@@ -125,7 +125,7 @@ function setupRemoteUi(invoke) {
   };
 }
 
-test('ssh config discovery populates presets and applies host details cleanly', async () => {
+test('ssh config discovery populates presets, key picker, known_hosts, active peers, smart paste and saved chips', async () => {
   const calls = [];
   const ui = setupRemoteUi(async (cmd, args) => {
     calls.push({ cmd, args });
@@ -136,7 +136,12 @@ test('ssh config discovery populates presets and applies host details cleanly', 
         config_path: 'C:\\Users\\demo\\.ssh\\config',
         hosts: [
           { alias: 'prod-hk', host_name: '203.0.113.10', user: 'ops', port: 2222, identity_file: '~/.ssh/id_ed25519', proxy_jump: 'bastion', host_key_alias: 'legacy-hk' }
-        ]
+        ],
+        keys: [
+          { name: 'Lightsail.pem', path: 'C:\\Users\\demo\\.ssh\\Lightsail.pem' }
+        ],
+        known_hosts: ['3.25.239.76'],
+        active_peers: [{ host: '198.51.100.7', port: 22, process: 'ssh.exe' }]
       };
     }
     throw new Error(`unexpected ${cmd}`);
@@ -147,7 +152,10 @@ test('ssh config discovery populates presets and applies host details cleanly', 
   assert.equal(calls.length, 1);
   assert.equal(calls[0].cmd, 'remote_discover_ssh_hosts');
   assert.equal(ui.get('remote-ssh-preset').disabled, false);
-  assert.match(ui.get('remote-ssh-env').textContent, /发现 1 台主机/);
+  assert.match(ui.get('remote-ssh-env').textContent, /私钥 1/);
+  assert.equal(ui.get('remote-key-picker').children.length, 2);
+  assert.ok(ui.get('remote-known-hosts-list').children.length >= 2);
+  assert.equal(ui.get('remote-server-chips').children.length, 2);
 
   ui.get('remote-ssh-preset').value = 'prod-hk';
   ui.get('remote-ssh-preset').onchange();
@@ -157,6 +165,20 @@ test('ssh config discovery populates presets and applies host details cleanly', 
   assert.equal(ui.get('remote-identity').value, '~/.ssh/id_ed25519');
   assert.equal(ui.get('remote-jump').value, 'bastion');
   assert.equal(ui.get('remote-hostkey-alias').value, 'legacy-hk');
+
+  // Smart paste full ssh CLI command into host input
+  ui.get('remote-host').value = 'ssh -i "C:\\Users\\demo\\.ssh\\Lightsail.pem" -o HostKeyAlias=3.25.239.76 -p 22 admin@3.107.70.164';
+  ui.get('remote-host').oninput();
+  assert.equal(ui.get('remote-host').value, '3.107.70.164');
+  assert.equal(ui.get('remote-user').value, 'admin');
+  assert.equal(ui.get('remote-identity').value, 'C:\\Users\\demo\\.ssh\\Lightsail.pem');
+  assert.equal(ui.get('remote-key-picker').value, 'C:\\Users\\demo\\.ssh\\Lightsail.pem');
+  assert.equal(ui.get('remote-hostkey-alias').value, '3.25.239.76');
+  assert.equal(ui.get('remote-hostkey').value, 'strict');
+
+  // Save as quick chip
+  ui.get('remote-save-profile').onclick();
+  assert.match(ui.content(ui.get('remote-server-chips')), /admin@3\.107\.70\.164/);
 });
 
 test('validation rejects option-like SSH hosts and credential URLs before invoking backend', async () => {

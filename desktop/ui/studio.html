@@ -452,7 +452,7 @@
         <div id="remote-a11y-announcer" class="visually-hidden" aria-live="polite"></div>
 
         <section class="panel remote-connect-panel" aria-labelledby="remote-title">
-          <div class="panel-head">
+          <div class="panel-head remote-panel-head">
             <div>
               <h3 id="remote-title">服务器网络流动监控</h3>
               <span id="remote-visibility-pill" class="panel-sub">等待连接</span>
@@ -470,24 +470,29 @@
 
           <form id="remote-form" class="remote-form" novalidate>
             <div id="remote-ssh-fields" class="remote-fields-group">
-              <div class="remote-preset-row">
-                <label for="remote-ssh-preset">快捷配置</label>
-                <select id="remote-ssh-preset" aria-label="从 SSH 配置选择服务器" disabled>
-                  <option value="">正在读取 ~/.ssh/config…</option>
-                </select>
-                <button id="remote-ssh-refresh" type="button" class="btn-subtle">刷新配置</button>
-                <span id="remote-ssh-env" class="panel-sub"></span>
+              <div class="remote-quick-bar">
+                <div class="remote-quick-head">
+                  <span class="remote-quick-label">自动发现与快捷服务器</span>
+                  <span id="remote-ssh-env" class="panel-sub"></span>
+                  <button id="remote-ssh-refresh" type="button" class="btn-subtle remote-refresh-btn">重新扫描</button>
+                </div>
+                <div id="remote-server-chips" class="remote-chip-strip" role="group" aria-label="快捷服务器列表"></div>
+                <div class="remote-preset-row" hidden>
+                  <select id="remote-ssh-preset" aria-label="从 SSH 配置选择服务器" disabled>
+                    <option value="">正在读取 ~/.ssh/config…</option>
+                  </select>
+                </div>
               </div>
 
               <div class="remote-input-grid">
                 <div class="remote-field">
                   <label for="remote-host">服务器地址 / SSH 别名</label>
-                  <span id="remote-host-hint" class="remote-field-hint">域名、IPv4/IPv6 或 ~/.ssh/config Host 别名</span>
-                  <input id="remote-host" name="host" required spellcheck="false" autocomplete="off" placeholder="例如 prod-edge 或 203.0.113.10" pattern="[^-\s][A-Za-z0-9._:\-\[\]]*" aria-describedby="remote-host-hint" data-error="remote-host-error">
+                  <span id="remote-host-hint" class="remote-field-hint" title="支持域名、IP、~/.ssh/config 别名，或直接粘贴整条 ssh 命令自动填表">支持 IP/别名，或直接粘贴整条 ssh 命令</span>
+                  <input id="remote-host" name="host" list="remote-known-hosts-list" required spellcheck="false" autocomplete="off" placeholder="例如 prod-edge、3.107.70.164 或粘贴 ssh -i ..." pattern="[^-\s][A-Za-z0-9._:\-\[\]]*" aria-describedby="remote-host-hint" data-error="remote-host-error">
                   <div id="remote-host-error" class="remote-field-error" hidden><span role="img" aria-label="错误">!</span> 请输入有效主机名、IP 或 SSH 别名（不能以 - 开头或含空格）。</div>
                 </div>
 
-                <div class="remote-field remote-field-narrow">
+                <div class="remote-field">
                   <label for="remote-port">端口</label>
                   <span id="remote-port-hint" class="remote-field-hint">默认 22</span>
                   <input id="remote-port" name="port" type="number" min="1" max="65535" value="22" required aria-describedby="remote-port-hint" data-error="remote-port-error">
@@ -496,11 +501,11 @@
 
                 <div class="remote-field">
                   <label for="remote-user">用户名（可选）</label>
-                  <span id="remote-user-hint" class="remote-field-hint">留空则复用 SSH 配置默认用户</span>
-                  <input id="remote-user" name="user" spellcheck="false" autocomplete="username" placeholder="root / ubuntu">
+                  <span id="remote-user-hint" class="remote-field-hint">留空复用 SSH 配置</span>
+                  <input id="remote-user" name="user" spellcheck="false" autocomplete="username" placeholder="admin / root / ubuntu">
                 </div>
 
-                <div class="remote-field remote-field-narrow">
+                <div class="remote-field">
                   <label for="remote-interval">采样间隔</label>
                   <span id="remote-interval-hint" class="remote-field-hint">单连接持续推流</span>
                   <select id="remote-interval" aria-describedby="remote-interval-hint">
@@ -512,23 +517,35 @@
                 </div>
               </div>
 
+              <div class="remote-input-grid remote-row2-grid">
+                <div class="remote-field">
+                  <label for="remote-key-picker">本机私钥（自动扫描 ~/.ssh）</label>
+                  <span class="remote-field-hint">一键选用本机 .pem / id_* 私钥，留空走 ssh-agent</span>
+                  <select id="remote-key-picker" aria-label="自动发现的本机 SSH 私钥">
+                    <option value="">自动（ssh-agent / 默认私钥）</option>
+                  </select>
+                </div>
+
+                <div class="remote-field">
+                  <label for="remote-hostkey-alias">HostKeyAlias（可选）</label>
+                  <span class="remote-field-hint">换绑静态 IP 后复用 known_hosts 已信任指纹</span>
+                  <input id="remote-hostkey-alias" list="remote-known-hosts-list" spellcheck="false" placeholder="留空按当前地址校验，或从下拉选旧 IP">
+                </div>
+              </div>
+              <datalist id="remote-known-hosts-list"></datalist>
+
               <details class="controller-advanced remote-advanced">
-                <summary>高级 SSH 选项（私钥、跳板机与指纹策略）</summary>
+                <summary>更多 SSH 选项（手动私钥路径、跳板机与指纹策略）</summary>
                 <div class="remote-input-grid remote-advanced-grid">
                   <div class="remote-field">
-                    <label for="remote-identity">私钥文件路径（可选）</label>
-                    <span class="remote-field-hint">留空使用 ssh-agent 或默认私钥</span>
+                    <label for="remote-identity">手动私钥路径（可选）</label>
+                    <span class="remote-field-hint">上方下拉选择时会自动同步到此处</span>
                     <input id="remote-identity" spellcheck="false" placeholder="C:\Users\you\.ssh\id_ed25519">
                   </div>
                   <div class="remote-field">
                     <label for="remote-jump">跳板机 ProxyJump（可选）</label>
                     <span class="remote-field-hint">对应 OpenSSH -J 参数</span>
                     <input id="remote-jump" spellcheck="false" placeholder="bastion.example.net">
-                  </div>
-                  <div class="remote-field">
-                    <label for="remote-hostkey-alias">HostKeyAlias（可选）</label>
-                    <span class="remote-field-hint">换绑静态 IP 后复用同实例已信任指纹</span>
-                    <input id="remote-hostkey-alias" spellcheck="false" placeholder="例如旧 IP 或实例别名">
                   </div>
                   <div class="remote-field">
                     <label for="remote-hostkey">主机指纹校验</label>
@@ -550,7 +567,7 @@
                   <input id="remote-metrics-url" name="metrics_url" type="url" spellcheck="false" placeholder="http://127.0.0.1:9100/metrics" aria-describedby="remote-metrics-hint" data-error="remote-metrics-error">
                   <div id="remote-metrics-error" class="remote-field-error" hidden><span role="img" aria-label="错误">!</span> 请输入有效的 http:// 或 https:// 指标地址，且不要包含 user:pass@。</div>
                 </div>
-                <div class="remote-field remote-field-narrow">
+                <div class="remote-field">
                   <label for="remote-prom-interval">拉取间隔</label>
                   <span class="remote-field-hint">只读 GET</span>
                   <select id="remote-prom-interval">
@@ -565,6 +582,7 @@
             <div class="remote-form-actions">
               <button id="remote-start" type="submit" class="btn-primary">开始监控</button>
               <button id="remote-stop" type="button" class="btn-subtle" disabled>停止</button>
+              <button id="remote-save-profile" type="button" class="btn-subtle">保存为快捷服务器</button>
               <div id="remote-feedback" class="remote-feedback" role="status"></div>
             </div>
           </form>
@@ -588,8 +606,8 @@
           </article>
           <article class="metric-card metric-neutral">
             <span class="metric-label">远端主机</span>
-            <strong id="remote-host-meta">尚未连接</strong>
-            <span id="remote-sample-meta" class="metric-foot">支持 SSH 持久流与 Prometheus</span>
+            <strong id="remote-host-meta" class="metric-host-value">尚未连接</strong>
+            <span id="remote-sample-meta" class="metric-sub">支持 SSH 持久流与 Prometheus</span>
           </article>
         </div>
 
@@ -607,7 +625,7 @@
           <div class="remote-relay-grid">
             <div class="remote-seg-cell" id="remote-seg-in-card" data-tone="neutral">
               <div class="home-dim-head">
-                <span class="home-dim-label">入站转发段（客户端→服务器）</span>
+                <span class="home-dim-label">入站转发段 · 客户端→服务器</span>
                 <strong id="remote-seg-in-score" class="home-dim-score">—</strong>
               </div>
               <div id="remote-seg-in-metric" class="home-dim-metric">等待入站连接</div>
@@ -615,7 +633,7 @@
             </div>
             <div class="remote-seg-cell" id="remote-seg-out-card" data-tone="neutral">
               <div class="home-dim-head">
-                <span class="home-dim-label">出站转发段（服务器→目标站）</span>
+                <span class="home-dim-label">出站转发段 · 服务器→目标</span>
                 <strong id="remote-seg-out-score" class="home-dim-score">—</strong>
               </div>
               <div id="remote-seg-out-metric" class="home-dim-metric">等待出站连接</div>

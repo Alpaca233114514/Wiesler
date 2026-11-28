@@ -38,6 +38,9 @@
 
   let mode = 'ssh_stream';
   let discoveredHosts = [];
+  let discoveredKeys = [];
+  let discoveredKnownHosts = [];
+  let discoveredActivePeers = [];
   let discoveredOnce = false;
   let discoverBusy = false;
   let pollTimer = null;
@@ -45,6 +48,7 @@
   let generation = 0;
   let latestSnapshot = null;
   let isActiveView = false;
+  const PROFILES_KEY = 'wiesler.remoteFlow.profiles';
   const changeListeners = new Set();
   function notifyChange() {
     for (const fn of changeListeners) {
@@ -221,34 +225,279 @@
     savePrefs();
   }
 
+  function readSavedProfiles() {
+    try {
+      const raw = window.localStorage?.getItem(PROFILES_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      return Array.isArray(list) ? list.filter(p => p && typeof p.host === 'string' && p.host.trim()) : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function writeSavedProfiles(list) {
+    try {
+      window.localStorage?.setItem(PROFILES_KEY, JSON.stringify(list.slice(0, 12)));
+    } catch (_) {}
+  }
+
+  function syncKeyPickerWithIdentity() {
+    const picker = $('remote-key-picker');
+    const idInput = $('remote-identity');
+    if (!picker || !idInput) return;
+    const val = idInput.value.trim();
+    const matched = discoveredKeys.find(k => k.path === val || k.name === val);
+    picker.value = matched ? matched.path : '';
+  }
+
+  // 解析用户直接粘贴的完整 `ssh ...` 命令或 `user@host:port` 简写，免去逐框手动输入。
+  // Parse a pasted `ssh ...` CLI command or `user@host[:port]` shorthand into form fields.
+  function parseSshCommand(raw) {
+    const input = String(raw || '').trim();
+    if (!input) return null;
+    const looksLikeCmd = /^ssh(?:\.exe)?\s+/i.test(input);
+    const looksLikeUserHost = !/\s/.test(input) && /^[^\s@]+@[^\s@]+$/.test(input);
+    if (!looksLikeCmd && !looksLikeUserHost) return null;
+
+    if (looksLikeUserHost) {
+      const [user, hostPart] = input.split('@');
+      let host = hostPart;
+      let port = null;
+      const m = hostPart.match(/^([^:\[\]]+):(\d{1,5})$/);
+      if (m) {
+        host = m[1];
+        port = Number(m[2]);
+      }
+      return { host, user, port };
+    }
+
+    const tokens = [];
+    const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+    let match;
+    while ((match = re.exec(input)) !== null) {
+      tokens.push(match[1] ?? match[2] ?? match[3]);
+    }
+    if (!tokens.length || !/^ssh(?:\.exe)?$/i.test(tokens[0])) return null;
+
+    const out = {};
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok === '--') {
+        if (tokens[i + 1]) {
+          out._dest = tokens[i + 1];
+        }
+        break;
+      }
+      if (tok === '-p' && tokens[i + 1]) {
+        const p = Number(tokens[++i]);
+        if (Number.isInteger(p) && p >= 1 && p <= 65535) out.port = p;
+      } else if (tok === '-l' && tokens[i + 1]) {
+        out.user = tokens[++i];
+      } else if (tok === '-i' && tokens[i + 1]) {
+        out.identity_file = tokens[++i];
+      } else if (tok === '-J' && tokens[i + 1]) {
+        out.jump_host = tokens[++i];
+      } else if (tok === '-o' && tokens[i + 1]) {
+        const opt = tokens[++i];
+        const eq = opt.indexOf('=');
+        if (eq > 0) {
+          const k = opt.slice(0, eq).toLowerCase();
+          const v = opt.slice(eq + 1);
+          if (k === 'hostkeyalias') out.host_key_alias = v;
+          else if (k === 'stricthostkeychecking' && v.toLowerCase() === 'yes') out.host_key_policy = 'strict';
+          else if (k === 'identityfile') out.identity_file = v;
+          else if (k === 'proxyjump') out.jump_host = v;
+          else if (k === 'port') {
+            const p = Number(v);
+            if (Number.isInteger(p) && p >= 1 && p <= 65535) out.port = p;
+          } else if (k === 'user') out.user = v;
+        }
+      } else if (tok.startsWith('-')) {
+        // 跳过不带参数或未使用的单字母标志（如 -T、-v、-N）。
+      } else if (!out._dest) {
+        out._dest = tok;
+        break;
+      }
+    }
+
+    if (!out._dest) return null;
+    if (out._dest.includes('@')) {
+      const [u, h] = out._dest.split('@');
+      if (u && !out.user) out.user = u;
+      out.host = h;
+    } else {
+      out.host = out._dest;
+    }
+    delete out._dest;
+    return out.host ? out : null;
+  }
+
+  function applyParsedFields(fields, sourceLabel) {
+    if (!fields) return;
+    setMode('ssh_stream');
+    if (fields.host != null && $('remote-host')) $('remote-host').value = fields.host;
+    if (fields.port != null && $('remote-port')) $('remote-port').value = String(fields.port);
+    else if ($('remote-port') && !fields.keepPort) $('remote-port').value = '22';
+    if (fields.user != null && $('remote-user')) $('remote-user').value = fields.user;
+    if (fields.identity_file != null && $('remote-identity')) $('remote-identity').value = fields.identity_file;
+    if (fields.jump_host != null && $('remote-jump')) $('remote-jump').value = fields.jump_host;
+    if (fields.host_key_alias != null && $('remote-hostkey-alias')) $('remote-hostkey-alias').value = fields.host_key_alias;
+    if (fields.host_key_policy && $('remote-hostkey')) $('remote-hostkey').value = fields.host_key_policy;
+    else if (fields.host_key_alias && $('remote-hostkey')) $('remote-hostkey').value = 'strict';
+    if (fields.interval_secs && $('remote-interval')) $('remote-interval').value = String(fields.interval_secs);
+    syncKeyPickerWithIdentity();
+    validateField($('remote-host'));
+    validateField($('remote-port'));
+    savePrefs();
+    if (sourceLabel && $('remote-feedback')) {
+      $('remote-feedback').replaceChildren(text('p', sourceLabel, 'panel-sub'));
+    }
+  }
+
+  function renderServerChips() {
+    const strip = $('remote-server-chips');
+    if (!strip) return;
+    strip.replaceChildren();
+    const saved = readSavedProfiles();
+    let count = 0;
+
+    for (const prof of saved) {
+      const chip = text('button', '', 'remote-chip');
+      chip.type = 'button';
+      const label = prof.user ? `${prof.user}@${prof.host}` : prof.host;
+      chip.append(text('span', label), text('span', '已保存', 'remote-chip-tag'));
+      chip.title = `一键填入 ${label}${prof.host_key_alias ? ` (HostKeyAlias ${prof.host_key_alias})` : ''}`;
+      chip.onclick = () => applyParsedFields(prof, `已载入快捷服务器：${label}`);
+
+      const del = text('span', '×', 'remote-chip-del');
+      del.setAttribute('role', 'button');
+      del.setAttribute('aria-label', `删除已保存服务器 ${label}`);
+      del.onclick = e => {
+        e?.stopPropagation?.();
+        writeSavedProfiles(readSavedProfiles().filter(p => !(p.host === prof.host && (p.user || '') === (prof.user || '') && (p.port || 22) === (prof.port || 22))));
+        renderServerChips();
+      };
+      chip.append(del);
+      strip.append(chip);
+      count++;
+    }
+
+    for (const h of discoveredHosts) {
+      if (saved.some(p => p.host === h.alias)) continue;
+      const chip = text('button', '', 'remote-chip');
+      chip.type = 'button';
+      chip.append(text('span', h.alias), text('span', 'ssh config', 'remote-chip-tag'));
+      chip.title = [h.user ? `${h.user}@` : '', h.host_name || h.alias, h.port && h.port !== 22 ? `:${h.port}` : ''].join('');
+      chip.onclick = () => applySshPreset(h.alias);
+      strip.append(chip);
+      count++;
+    }
+
+    for (const peer of discoveredActivePeers) {
+      if (saved.some(p => p.host === peer.host) || discoveredHosts.some(h => h.host_name === peer.host)) continue;
+      const chip = text('button', '', 'remote-chip');
+      chip.type = 'button';
+      chip.append(text('span', `${peer.host}:${peer.port}`), text('span', '活跃 SSH', 'remote-chip-tag'));
+      chip.title = `本机当前活跃 SSH 连接（${peer.process || 'TCP :22'}）`;
+      chip.onclick = () => applyParsedFields({ host: peer.host, port: peer.port, keepPort: true }, `已填入当前活跃 SSH 目标 ${peer.host}`);
+      strip.append(chip);
+      count++;
+    }
+
+    if (count === 0) {
+      strip.append(text('span', '暂未发现快捷配置，可粘贴整条 ssh 命令到下方地址框或填写后点击「保存为快捷服务器」', 'remote-chip-empty'));
+    }
+  }
+
+  function saveCurrentProfile() {
+    if (mode !== 'ssh_stream') return;
+    if (!validateField($('remote-host'), { force: true }) || !validateField($('remote-port'), { force: true })) return;
+    const cfg = collectConfig();
+    const prof = {
+      host: cfg.host,
+      port: cfg.port,
+      user: cfg.user,
+      identity_file: cfg.identity_file,
+      jump_host: cfg.jump_host,
+      host_key_alias: cfg.host_key_alias,
+      host_key_policy: cfg.host_key_policy,
+      interval_secs: cfg.interval_secs
+    };
+    const rest = readSavedProfiles().filter(p => !(p.host === prof.host && (p.user || '') === (prof.user || '') && (p.port || 22) === (prof.port || 22)));
+    writeSavedProfiles([prof, ...rest]);
+    renderServerChips();
+    if ($('remote-feedback')) {
+      $('remote-feedback').replaceChildren(text('p', `已保存快捷服务器 ${prof.user ? `${prof.user}@` : ''}${prof.host}`, 'panel-sub'));
+    }
+  }
+
   function renderSshPresets(report) {
     const select = $('remote-ssh-preset');
     const hint = $('remote-ssh-env');
+    const hosts = Array.isArray(report?.hosts) ? report.hosts : [];
+    const keys = Array.isArray(report?.keys) ? report.keys : [];
+    const knownHosts = Array.isArray(report?.known_hosts) ? report.known_hosts : [];
+    const activePeers = Array.isArray(report?.active_peers) ? report.active_peers : [];
+    discoveredHosts = hosts;
+    discoveredKeys = keys;
+    discoveredKnownHosts = knownHosts;
+    discoveredActivePeers = activePeers;
+
     if (hint) {
       if (!report) {
-        hint.textContent = '正在检查本机 OpenSSH 客户端…';
+        hint.textContent = '正在扫描本机 OpenSSH、私钥与活跃连接…';
       } else if (!report.ssh_available) {
-        hint.textContent = '未检测到系统 ssh 客户端，可先安装 Windows OpenSSH 或改用 Prometheus 模式';
-      } else if (report.hosts?.length) {
-        hint.textContent = `已从 ~/.ssh/config 发现 ${report.hosts.length} 台主机配置`;
+        hint.textContent = '未检测到系统 ssh 客户端，可安装 Windows OpenSSH 或改用 Prometheus 模式';
       } else {
-        hint.textContent = 'OpenSSH 可用 · 可直接填写服务器地址（使用本机密钥 / ssh-agent）';
+        const parts = [`ssh config ${hosts.length}`];
+        if (keys.length) parts.push(`私钥 ${keys.length}`);
+        if (knownHosts.length) parts.push(`known_hosts ${knownHosts.length}`);
+        if (activePeers.length) parts.push(`活跃 SSH ${activePeers.length}`);
+        hint.textContent = `已自动发现：${parts.join(' · ')}`;
       }
     }
-    if (!select) return;
-    select.replaceChildren();
-    const hosts = Array.isArray(report?.hosts) ? report.hosts : [];
-    discoveredHosts = hosts;
-    const placeholder = text('option', hosts.length ? `从 ~/.ssh/config 选择主机（${hosts.length}）…` : '未在 ~/.ssh/config 发现命名主机');
-    placeholder.value = '';
-    select.append(placeholder);
-    for (const h of hosts) {
-      const detail = [h.user ? `${h.user}@` : '', h.host_name || h.alias, h.port && h.port !== 22 ? `:${h.port}` : ''].join('');
-      const opt = text('option', h.host_name ? `${h.alias} · ${detail}` : h.alias);
-      opt.value = h.alias;
-      select.append(opt);
+
+    const keyPicker = $('remote-key-picker');
+    if (keyPicker) {
+      const prevVal = $('remote-identity')?.value?.trim() || keyPicker.value || '';
+      keyPicker.replaceChildren();
+      const autoOpt = text('option', keys.length ? `自动（ssh-agent / 默认私钥 · 已扫到 ${keys.length} 把）` : '自动（ssh-agent / 默认私钥）');
+      autoOpt.value = '';
+      keyPicker.append(autoOpt);
+      for (const k of keys) {
+        const opt = text('option', k.name);
+        opt.value = k.path;
+        opt.title = k.path;
+        keyPicker.append(opt);
+      }
+      if (prevVal && keys.some(k => k.path === prevVal)) keyPicker.value = prevVal;
     }
-    select.disabled = hosts.length === 0;
+
+    const dataList = $('remote-known-hosts-list');
+    if (dataList) {
+      dataList.replaceChildren();
+      const suggestions = [...new Set([...hosts.map(h => h.alias), ...knownHosts, ...activePeers.map(p => p.host)])];
+      for (const item of suggestions) {
+        const opt = text('option', '');
+        opt.value = item;
+        dataList.append(opt);
+      }
+    }
+
+    if (select) {
+      select.replaceChildren();
+      const placeholder = text('option', hosts.length ? `从 ~/.ssh/config 选择主机（${hosts.length}）…` : '未在 ~/.ssh/config 发现命名主机');
+      placeholder.value = '';
+      select.append(placeholder);
+      for (const h of hosts) {
+        const detail = [h.user ? `${h.user}@` : '', h.host_name || h.alias, h.port && h.port !== 22 ? `:${h.port}` : ''].join('');
+        const opt = text('option', h.host_name ? `${h.alias} · ${detail}` : h.alias);
+        opt.value = h.alias;
+        select.append(opt);
+      }
+      select.disabled = hosts.length === 0;
+    }
+    renderServerChips();
   }
 
   async function discoverSshHosts(force = false) {
@@ -277,15 +526,14 @@
     if (!entry) return;
     // 优先使用 SSH 别名以便保留 ~/.ssh/config 中的全部高级选项。
     // Prefer the SSH config alias so OpenSSH applies all Host directives cleanly.
-    if ($('remote-host')) $('remote-host').value = entry.alias;
-    if ($('remote-port')) $('remote-port').value = String(entry.port || 22);
-    if ($('remote-user')) $('remote-user').value = entry.user || '';
-    if ($('remote-identity')) $('remote-identity').value = entry.identity_file || '';
-    if ($('remote-jump')) $('remote-jump').value = entry.proxy_jump || '';
-    if ($('remote-hostkey-alias')) $('remote-hostkey-alias').value = entry.host_key_alias || '';
-    validateField($('remote-host'));
-    validateField($('remote-port'));
-    savePrefs();
+    applyParsedFields({
+      host: entry.alias,
+      port: entry.port || 22,
+      user: entry.user || '',
+      identity_file: entry.identity_file || '',
+      jump_host: entry.proxy_jump || '',
+      host_key_alias: entry.host_key_alias || ''
+    }, `已填入 ~/.ssh/config 主机：${entry.alias}`);
   }
 
   function renderTrend(history) {
@@ -824,6 +1072,30 @@
         if ($('remote-ssh-preset').value) applySshPreset($('remote-ssh-preset').value);
       };
     }
+    if ($('remote-key-picker')) {
+      $('remote-key-picker').onchange = () => {
+        if ($('remote-identity')) $('remote-identity').value = $('remote-key-picker').value || '';
+        savePrefs();
+      };
+    }
+    if ($('remote-identity')) {
+      $('remote-identity').oninput = () => {
+        syncKeyPickerWithIdentity();
+      };
+    }
+    if ($('remote-host')) {
+      const origOnInput = $('remote-host').oninput;
+      $('remote-host').oninput = e => {
+        const parsed = parseSshCommand($('remote-host').value);
+        if (parsed) {
+          applyParsedFields(parsed, '已从 SSH 命令自动拆解填入主机、用户与参数');
+          return;
+        }
+        origOnInput?.(e);
+      };
+    }
+    if ($('remote-save-profile')) $('remote-save-profile').onclick = saveCurrentProfile;
+    renderServerChips();
     if ($('remote-form')) {
       $('remote-form').onsubmit = e => {
         e.preventDefault();
@@ -881,6 +1153,8 @@
     startMonitoring,
     stopMonitoring,
     setMode,
+    parseSshCommand,
+    saveCurrentProfile,
     onChange: fn => { if (typeof fn === 'function') changeListeners.add(fn); },
     getSnapshot: () => latestSnapshot,
     isActive: () => isActiveView

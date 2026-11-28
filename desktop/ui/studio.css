@@ -2714,18 +2714,29 @@ details[open] > summary::after {
   background: var(--hover);
 }
 
+/* 5 项分项在 2 列网格中让末尾奇数项跨满整行，消除右下角空白缺口。
+   Span the trailing odd dimension across both columns to avoid an empty grid hole. */
+.home-dim-cell:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
 .home-dim-head {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
   inline-size: 100%;
+  min-inline-size: 0;
 }
 
 .home-dim-label {
   font-size: 13px;
   font-weight: 500;
   color: var(--text-secondary);
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .home-dim-score {
@@ -2964,11 +2975,18 @@ details[open] > summary::after {
   gap: 14px;
 }
 
+.remote-panel-head {
+  padding-bottom: 11px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
 .remote-head-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .remote-mode-note {
@@ -2990,6 +3008,100 @@ details[open] > summary::after {
   gap: 12px;
 }
 
+.remote-quick-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--surface-inset);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+
+.remote-quick-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-inline-size: 0;
+}
+
+.remote-quick-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.remote-quick-head .panel-sub {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-refresh-btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.remote-chip-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.remote-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.remote-chip:hover {
+  background: var(--hover);
+  border-color: var(--primary);
+}
+
+.remote-chip-tag {
+  font-size: 10.5px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+}
+
+.remote-chip-del {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  margin-inline-start: 2px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.remote-chip-del:hover {
+  background: var(--selected);
+  color: var(--danger);
+}
+
+.remote-chip-empty {
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .remote-preset-row {
   display: flex;
   align-items: center;
@@ -3005,13 +3117,17 @@ details[open] > summary::after {
 
 .remote-input-grid {
   display: grid;
-  grid-template-columns: minmax(200px, 2fr) minmax(96px, 0.7fr) minmax(130px, 1fr) minmax(120px, 0.9fr);
+  grid-template-columns: minmax(220px, 2.2fr) minmax(88px, 0.65fr) minmax(130px, 1fr) minmax(120px, 0.9fr);
   gap: 10px 12px;
-  align-items: start;
+  align-items: end;
+}
+
+.remote-row2-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .remote-advanced-grid {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   margin-top: 10px;
 }
 
@@ -3030,12 +3146,18 @@ details[open] > summary::after {
   font-size: 12px;
   font-weight: 600;
   color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .remote-field-hint {
   font-size: 11.5px;
   color: var(--muted);
   line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .remote-field input,
@@ -3090,6 +3212,23 @@ details[open] > summary::after {
 
 .remote-metrics {
   grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: stretch;
+}
+
+.remote-metrics .metric-card {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  align-content: stretch;
+  min-inline-size: 0;
+}
+
+.remote-metrics .metric-host-value {
+  font-size: 18px;
+  line-height: 1.35;
+  align-self: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .remote-trend-line-rx {
@@ -3288,9 +3427,11 @@ details[open] > summary::after {
 /* ==========================================================================
    SSH Relay Quality Segments & Weighted Score Breakdown Analysis
    ========================================================================== */
+/* 采用 2x2 宽幅发丝矩阵，与首页分项评分对齐且避免 4 列标题折行错位。
+   Use a 2x2 flat hairline matrix matching the Home dimension grid so labels never wrap unevenly. */
 .remote-relay-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1px;
   background: var(--line);
   border-bottom: 1px solid var(--line);
@@ -3299,8 +3440,9 @@ details[open] > summary::after {
 .remote-seg-cell {
   display: grid;
   grid-template-rows: auto auto 1fr;
-  gap: 4px;
-  padding: 13px 16px;
+  gap: 5px;
+  padding: 14px 18px;
+  min-block-size: 92px;
   background: var(--surface);
   min-inline-size: 0;
 }

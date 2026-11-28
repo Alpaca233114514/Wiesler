@@ -49,11 +49,27 @@ pub struct SshHostEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SshKeyEntry {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveSshPeer {
+    pub host: String,
+    pub port: u16,
+    pub process: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SshDiscoveryReport {
     pub ssh_available: bool,
     pub ssh_path: Option<String>,
     pub config_path: Option<String>,
     pub hosts: Vec<SshHostEntry>,
+    pub keys: Vec<SshKeyEntry>,
+    pub known_hosts: Vec<String>,
+    pub active_peers: Vec<ActiveSshPeer>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -308,24 +324,189 @@ fn resolve_executable(name: &str) -> Option<String> {
     None
 }
 
-/// 扫描本机 `~/.ssh/config`（只读）并确认系统 OpenSSH 客户端是否可用。
-/// Inspect `~/.ssh/config` read-only and verify local OpenSSH client availability.
+fn is_private_key_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".pub")
+        || lower.ends_with(".bak")
+        || lower.ends_with(".old")
+        || lower.ends_with(".tmp")
+        || lower.starts_with("known_hosts")
+        || lower.starts_with("authorized_keys")
+        || lower == "config"
+        || lower == "environment"
+    {
+        return false;
+    }
+    lower.ends_with(".pem")
+        || lower.ends_with(".key")
+        || lower.starts_with("id_ed25519")
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_ecdsa")
+}
+
+/// 解析 `~/.ssh/known_hosts` 中未哈希的主机/IP 列表（仅作自动补全建议，跳过哈希项与吊销项）。
+/// Parse unhashed host/IP entries from `~/.ssh/known_hosts` for Host/HostKeyAlias autocomplete.
+pub fn parse_known_hosts(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
+            continue;
+        }
+        let Some(first) = line.split_whitespace().next() else {
+            continue;
+        };
+        if first.starts_with('|') {
+            continue;
+        }
+        for token in first.split(',') {
+            let cleaned = if let Some(rest) = token.strip_prefix('[') {
+                rest.split_once(']').map(|(h, _)| h).unwrap_or(token)
+            } else {
+                token
+            };
+            if is_safe_host_token(cleaned) && !out.iter().any(|h| h == cleaned) {
+                out.push(cleaned.to_string());
+            }
+        }
+    }
+    out.truncate(48);
+    out
+}
+
+fn discover_ssh_keys(ssh_dir: &std::path::Path) -> Vec<SshKeyEntry> {
+    let Ok(entries) = fs::read_dir(ssh_dir) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_private_key_filename(name) {
+            continue;
+        }
+        keys.push(SshKeyEntry {
+            name: name.to_string(),
+            path: path.display().to_string(),
+        });
+    }
+    // 将 .pem 和常用 id_ed25519 排在前面方便一键选取。
+    // Sort .pem and id_ed25519 keys first for quick selection.
+    keys.sort_by(|a, b| {
+        let rank = |n: &str| {
+            let l = n.to_ascii_lowercase();
+            if l.ends_with(".pem") {
+                0
+            } else if l.starts_with("id_ed25519") {
+                1
+            } else {
+                2
+            }
+        };
+        rank(&a.name)
+            .cmp(&rank(&b.name))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    keys.truncate(32);
+    keys
+}
+
+fn discover_active_ssh_peers() -> Vec<ActiveSshPeer> {
+    let Ok(snap) = crate::sockets::collect_system() else {
+        return Vec::new();
+    };
+    let mut peers: Vec<ActiveSshPeer> = Vec::new();
+    for sock in snap.sockets {
+        let proc_name = snap
+            .processes
+            .get(&sock.pid)
+            .cloned()
+            .or_else(|| (!sock.process.is_empty()).then(|| sock.process.clone()));
+        let is_ssh_proc = proc_name
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("ssh.exe") || p.eq_ignore_ascii_case("ssh"));
+        if sock.remote_port != 22 && !is_ssh_proc {
+            continue;
+        }
+        if sock.remote_ip == "127.0.0.1"
+            || sock.remote_ip == "::1"
+            || !is_safe_host_token(&sock.remote_ip)
+        {
+            continue;
+        }
+        if peers
+            .iter()
+            .any(|p| p.host == sock.remote_ip && p.port == sock.remote_port)
+        {
+            continue;
+        }
+        peers.push(ActiveSshPeer {
+            host: sock.remote_ip,
+            port: sock.remote_port,
+            process: proc_name,
+        });
+    }
+    peers.truncate(12);
+    peers
+}
+
+/// 扫描本机 `~/.ssh/config`、`~/.ssh/` 私钥文件、`known_hosts` 及当前活跃 SSH 连接（全程只读，不读取任何私钥正文）。
+/// Inspect `~/.ssh/config`, key filenames, `known_hosts`, and active local SSH peers read-only (never reading key contents).
 pub fn discover_ssh_config() -> SshDiscoveryReport {
     let ssh_path = resolve_executable(ssh_binary());
     let ssh_available = ssh_path.is_some();
-    let config_file = home_dir().map(|h| h.join(".ssh").join("config"));
-    let (config_path, hosts) = match config_file {
-        Some(path) if path.is_file() => match fs::read_to_string(&path) {
-            Ok(content) => (Some(path.display().to_string()), parse_ssh_config(&content)),
-            Err(_) => (Some(path.display().to_string()), Vec::new()),
-        },
-        _ => (None, Vec::new()),
+    let ssh_dir = home_dir().map(|h| h.join(".ssh"));
+    let (config_path, mut hosts, keys, known_hosts) = match ssh_dir {
+        Some(dir) if dir.is_dir() => {
+            let cfg_file = dir.join("config");
+            let (cfg_path, mut parsed_hosts) = if cfg_file.is_file() {
+                let list = fs::read_to_string(&cfg_file)
+                    .map(|c| parse_ssh_config(&c))
+                    .unwrap_or_default();
+                (Some(cfg_file.display().to_string()), list)
+            } else {
+                (None, Vec::new())
+            };
+            // 同步扫描 `~/.ssh/config.d/` 子配置目录。
+            let conf_d = dir.join("config.d");
+            if let Ok(entries) = fs::read_dir(&conf_d) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && let Ok(text) = fs::read_to_string(&p)
+                    {
+                        for h in parse_ssh_config(&text) {
+                            if !parsed_hosts.iter().any(|e| e.alias == h.alias) {
+                                parsed_hosts.push(h);
+                            }
+                        }
+                    }
+                }
+            }
+            let found_keys = discover_ssh_keys(&dir);
+            let known_file = dir.join("known_hosts");
+            let found_known = fs::read_to_string(&known_file)
+                .map(|c| parse_known_hosts(&c))
+                .unwrap_or_default();
+            (cfg_path, parsed_hosts, found_keys, found_known)
+        }
+        _ => (None, Vec::new(), Vec::new(), Vec::new()),
     };
+    hosts.truncate(64);
+    let active_peers = discover_active_ssh_peers();
     SshDiscoveryReport {
         ssh_available,
         ssh_path,
         config_path,
         hosts,
+        keys,
+        known_hosts,
+        active_peers,
     }
 }
 
@@ -2456,6 +2637,24 @@ Host !ignored-box
         assert_eq!(hosts[0].proxy_jump.as_deref(), Some("bastion.example.net"));
         assert_eq!(hosts[0].host_key_alias.as_deref(), Some("legacy-edge-ip"));
         assert_eq!(hosts[1].alias, "staging-eu");
+
+        let known = parse_known_hosts(
+            "# comment\n\
+             |1|hashed== ssh-ed25519 AAAA\n\
+             3.25.239.76 ssh-ed25519 BBBB\n\
+             [edge.example.net]:2222,203.0.113.5 ssh-ed25519 CCCC\n\
+             @revoked old.example.net ssh-rsa DDDD\n",
+        );
+        assert_eq!(
+            known,
+            vec!["3.25.239.76", "edge.example.net", "203.0.113.5"]
+        );
+        assert!(is_private_key_filename(
+            "LightsailDefaultKey-ap-southeast-2.pem"
+        ));
+        assert!(is_private_key_filename("id_ed25519"));
+        assert!(!is_private_key_filename("id_ed25519.pub"));
+        assert!(!is_private_key_filename("known_hosts"));
     }
 
     #[test]
