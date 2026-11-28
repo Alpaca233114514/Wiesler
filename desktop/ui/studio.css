@@ -1378,6 +1378,21 @@ tr.selected td { background: var(--selected); }
   padding: 2px 9px;
 }
 
+.state-pill[data-tone="ok"] {
+  color: var(--mint);
+  border-color: color-mix(in srgb, var(--mint) 36%, var(--line));
+}
+
+.state-pill[data-tone="warn"] {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 38%, var(--line));
+}
+
+.state-pill[data-tone="danger"] {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
+}
+
 .mono-pill:empty { display: none; }
 
 .metrics {
@@ -2976,8 +2991,8 @@ details[open] > summary::after {
 }
 
 .remote-panel-head {
-  padding-bottom: 11px;
-  margin-bottom: 10px;
+  padding: 12px 16px;
+  margin: 0;
   border-bottom: 1px solid var(--line);
 }
 
@@ -2992,14 +3007,16 @@ details[open] > summary::after {
 .remote-mode-note {
   font-size: 12.5px;
   color: var(--text-secondary);
-  line-height: 1.5;
-  margin-bottom: 12px;
+  line-height: 1.55;
+  margin: 0;
+  padding: 12px 16px 0;
 }
 
 .remote-form {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  padding: 12px 16px 16px;
 }
 
 .remote-fields-group {
@@ -3069,6 +3086,14 @@ details[open] > summary::after {
 .remote-chip:hover {
   background: var(--hover);
   border-color: var(--primary);
+}
+
+.remote-chip.is-active-proxy {
+  border-color: color-mix(in srgb, var(--mint) 48%, var(--line-strong));
+}
+
+.remote-chip.is-active-proxy .remote-chip-tag {
+  color: var(--mint);
 }
 
 .remote-chip-tag {
@@ -3281,6 +3306,7 @@ details[open] > summary::after {
 
 .remote-map-wrap {
   position: relative;
+  margin: 12px 16px 14px;
   background: var(--surface-inset);
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);

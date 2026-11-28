@@ -142,6 +142,17 @@ test('ssh config discovery populates presets, key picker, known_hosts, active pe
         ],
         known_hosts: ['3.25.239.76'],
         active_peers: [{ host: '198.51.100.7', port: 22, process: 'ssh.exe' }],
+        proxy_nodes: [
+          {
+            name: 'VPS-Reality-443',
+            proxy_type: 'vless',
+            host: '3.107.70.164',
+            active: true,
+            suggested_key: 'C:\\Users\\demo\\.ssh\\Lightsail.pem',
+            suggested_host_key_alias: '3.25.239.76'
+          }
+        ],
+        aws_regions: ['ap-southeast-2'],
         env_key: {
           env_var: 'WIESLER_SSH_KEY_ENC',
           present: false,
@@ -172,13 +183,21 @@ test('ssh config discovery populates presets, key picker, known_hosts, active pe
   assert.equal(calls.length, 1);
   assert.equal(calls[0].cmd, 'remote_discover_ssh_hosts');
   assert.equal(ui.get('remote-ssh-preset').disabled, false);
+  assert.match(ui.get('remote-ssh-env').textContent, /代理节点 1（1 活跃）/);
   assert.match(ui.get('remote-ssh-env').textContent, /私钥 1/);
   assert.equal(ui.get('remote-key-picker').children.length, 2);
-  assert.ok(ui.get('remote-known-hosts-list').children.length >= 2);
-  assert.equal(ui.get('remote-server-chips').children.length, 2);
+  assert.ok(ui.get('remote-known-hosts-list').children.length >= 3);
+  // Chips: proxy node (VPS-Reality-443) + ssh config (prod-hk) + active peer + known_hosts (3.25.239.76)
+  assert.equal(ui.get('remote-server-chips').children.length, 4);
+  assert.match(ui.content(ui.get('remote-server-chips').children[0]), /VPS-Reality-443.*当前转发节点/);
+
+  // Clicking discovered active proxy node fills host, suggested key picker & HostKeyAlias
+  ui.get('remote-server-chips').children[0].onclick();
+  assert.equal(ui.get('remote-host').value, '3.107.70.164');
+  assert.equal(ui.get('remote-hostkey-alias').value, '3.25.239.76');
+  assert.equal(ui.get('remote-key-picker').value, 'C:\\Users\\demo\\.ssh\\Lightsail.pem');
 
   // Encrypt selected local key into salted DPAPI environment variable
-  ui.get('remote-key-picker').value = 'C:\\Users\\demo\\.ssh\\Lightsail.pem';
   await ui.get('remote-encrypt-to-env').onclick();
   assert.equal(calls[1].cmd, 'remote_encrypt_key_to_env');
   assert.equal(calls[1].args.envVar, 'WIESLER_SSH_KEY_ENC');

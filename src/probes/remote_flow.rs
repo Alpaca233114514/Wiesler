@@ -63,6 +63,16 @@ pub struct ActiveSshPeer {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredProxyNode {
+    pub name: String,
+    pub proxy_type: String,
+    pub host: String,
+    pub active: bool,
+    pub suggested_key: Option<String>,
+    pub suggested_host_key_alias: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SshDiscoveryReport {
     pub ssh_available: bool,
     pub ssh_path: Option<String>,
@@ -71,6 +81,8 @@ pub struct SshDiscoveryReport {
     pub keys: Vec<SshKeyEntry>,
     pub known_hosts: Vec<String>,
     pub active_peers: Vec<ActiveSshPeer>,
+    pub proxy_nodes: Vec<DiscoveredProxyNode>,
+    pub aws_regions: Vec<String>,
     pub env_key: EnvKeyStatus,
 }
 
@@ -420,12 +432,12 @@ fn discover_ssh_keys(ssh_dir: &std::path::Path) -> Vec<SshKeyEntry> {
     keys
 }
 
-fn discover_active_ssh_peers() -> Vec<ActiveSshPeer> {
-    let Ok(snap) = crate::sockets::collect_system() else {
+fn discover_active_ssh_peers(snap: Option<&crate::sockets::SocketSnapshot>) -> Vec<ActiveSshPeer> {
+    let Some(snap) = snap else {
         return Vec::new();
     };
     let mut peers: Vec<ActiveSshPeer> = Vec::new();
-    for sock in snap.sockets {
+    for sock in &snap.sockets {
         let proc_name = snap
             .processes
             .get(&sock.pid)
@@ -450,7 +462,7 @@ fn discover_active_ssh_peers() -> Vec<ActiveSshPeer> {
             continue;
         }
         peers.push(ActiveSshPeer {
-            host: sock.remote_ip,
+            host: sock.remote_ip.clone(),
             port: sock.remote_port,
             process: proc_name,
         });
@@ -459,12 +471,319 @@ fn discover_active_ssh_peers() -> Vec<ActiveSshPeer> {
     peers
 }
 
-/// 扫描本机 `~/.ssh/config`、`~/.ssh/` 私钥文件、`known_hosts` 及当前活跃 SSH 连接（全程只读，不读取任何私钥正文）。
-/// Inspect `~/.ssh/config`, key filenames, `known_hosts`, and active local SSH peers read-only (never reading key contents).
+fn clean_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return inner.trim().to_string();
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        return inner.trim().to_string();
+    }
+    trimmed
+        .split(" #")
+        .next()
+        .unwrap_or(trimmed)
+        .trim()
+        .trim_matches(['"', '\''])
+        .to_string()
+}
+
+fn is_non_local_host(host: &str) -> bool {
+    if !is_safe_host_token(host)
+        || host.eq_ignore_ascii_case("localhost")
+        || host == "0.0.0.0"
+        || host == "::"
+        || host == "::1"
+        || host.starts_with("127.")
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return !ip.is_loopback() && !ip.is_unspecified();
+    }
+    true
+}
+
+/// 从本地 Clash/Mihomo 运行配置中仅提取节点名、协议类型与服务器地址（绝不读取任何密钥、密码或 UUID）。
+/// Extract only proxy node name, type, and server host from local Clash/Mihomo YAML (never reading credentials).
+pub fn parse_proxy_nodes_from_yaml(content: &str) -> Vec<(String, String, String)> {
+    let mut nodes: Vec<(String, String, String)> = Vec::new();
+    let mut in_proxies = false;
+    let mut cur_name = String::new();
+    let mut cur_type = String::new();
+    let mut cur_server = String::new();
+
+    let flush_cur = |nodes: &mut Vec<(String, String, String)>,
+                     name: &mut String,
+                     ptype: &mut String,
+                     server: &mut String| {
+        if !server.is_empty() && is_non_local_host(server) {
+            let label = if name.is_empty() {
+                server.clone()
+            } else {
+                name.clone()
+            };
+            nodes.push((label, ptype.clone(), server.clone()));
+        }
+        name.clear();
+        ptype.clear();
+        server.clear();
+    };
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let is_top_level = !raw_line.starts_with([' ', '\t']);
+        if is_top_level {
+            if trimmed == "proxies:" {
+                in_proxies = true;
+                continue;
+            }
+            if in_proxies {
+                flush_cur(&mut nodes, &mut cur_name, &mut cur_type, &mut cur_server);
+                in_proxies = false;
+            }
+            continue;
+        }
+        if !in_proxies {
+            continue;
+        }
+
+        if let Some(inline_rest) = trimmed.strip_prefix('-').map(str::trim) {
+            flush_cur(&mut nodes, &mut cur_name, &mut cur_type, &mut cur_server);
+            if let Some(body) = inline_rest.strip_prefix('{') {
+                let body = body.rsplit_once('}').map(|(left, _)| left).unwrap_or(body);
+                for part in body.split(',') {
+                    if let Some((k, v)) = part.split_once(':') {
+                        let key = k.trim();
+                        let val = clean_yaml_scalar(v);
+                        if key == "name" {
+                            cur_name = val;
+                        } else if key == "type" {
+                            cur_type = val;
+                        } else if key == "server" {
+                            cur_server = val;
+                        }
+                    }
+                }
+                flush_cur(&mut nodes, &mut cur_name, &mut cur_type, &mut cur_server);
+                continue;
+            }
+            if let Some((k, v)) = inline_rest.split_once(':') {
+                let key = k.trim();
+                let val = clean_yaml_scalar(v);
+                if key == "name" {
+                    cur_name = val;
+                } else if key == "type" {
+                    cur_type = val;
+                } else if key == "server" {
+                    cur_server = val;
+                }
+            }
+            continue;
+        }
+
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            if key == "name" && cur_name.is_empty() {
+                cur_name = clean_yaml_scalar(v);
+            } else if key == "type" && cur_type.is_empty() {
+                cur_type = clean_yaml_scalar(v);
+            } else if key == "server" && cur_server.is_empty() {
+                cur_server = clean_yaml_scalar(v);
+            }
+        }
+    }
+    flush_cur(&mut nodes, &mut cur_name, &mut cur_type, &mut cur_server);
+    nodes
+}
+
+/// 仅从 `~/.aws/config` 读取区域提示（绝不读取 `~/.aws/credentials`）。
+/// Read region hints from `~/.aws/config` read-only (never touching `~/.aws/credentials`).
+pub fn parse_aws_config_regions(content: &str) -> Vec<String> {
+    let mut regions: Vec<String> = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("region")
+        {
+            let region = v.trim();
+            if !region.is_empty()
+                && region.len() <= 32
+                && region
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && !regions.iter().any(|r| r == region)
+            {
+                regions.push(region.to_string());
+            }
+        }
+    }
+    regions
+}
+
+fn suggest_cloud_key_for_ip(keys: &[SshKeyEntry], aws_regions: &[String]) -> Option<String> {
+    for region in aws_regions {
+        let needle = format!("lightsaildefaultkey-{region}");
+        if let Some(k) = keys
+            .iter()
+            .find(|k| k.name.to_ascii_lowercase().contains(&needle))
+        {
+            return Some(k.path.clone());
+        }
+    }
+    if let Some(k) = keys
+        .iter()
+        .find(|k| k.name.to_ascii_lowercase().contains("lightsail"))
+    {
+        return Some(k.path.clone());
+    }
+    let pems: Vec<&SshKeyEntry> = keys
+        .iter()
+        .filter(|k| k.name.to_ascii_lowercase().ends_with(".pem"))
+        .collect();
+    if pems.len() == 1 {
+        return Some(pems[0].path.clone());
+    }
+    None
+}
+
+fn suggest_host_key_alias_for_ip(host: &str, known_hosts: &[String]) -> Option<String> {
+    let ip: std::net::Ipv4Addr = host.parse().ok()?;
+    if known_hosts.iter().any(|k| k == host) {
+        return None;
+    }
+    let first_octet = ip.octets()[0];
+    let matches: Vec<&String> = known_hosts
+        .iter()
+        .filter(|entry| {
+            entry
+                .parse::<std::net::Ipv4Addr>()
+                .ok()
+                .is_some_and(|kh| kh.octets()[0] == first_octet)
+        })
+        .collect();
+    // 仅当同一云网段（/8）存在唯一已知指纹 IP 时才自动建议 HostKeyAlias，避免错配。
+    // Suggest HostKeyAlias only when a single unambiguous known_hosts IP shares the same /8 cloud prefix.
+    if matches.len() == 1 {
+        Some(matches[0].clone())
+    } else {
+        None
+    }
+}
+
+fn discover_proxy_nodes(
+    snap: Option<&crate::sockets::SocketSnapshot>,
+    keys: &[SshKeyEntry],
+    known_hosts: &[String],
+    aws_regions: &[String],
+) -> Vec<DiscoveredProxyNode> {
+    let mut active_proxy_ips: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(snap) = snap {
+        for sock in &snap.sockets {
+            let proc_name = snap
+                .processes
+                .get(&sock.pid)
+                .map(|s| s.as_str())
+                .unwrap_or(sock.process.as_str())
+                .to_ascii_lowercase();
+            if proc_name.contains("mihomo")
+                || proc_name.contains("clash")
+                || proc_name.contains("sing-box")
+                || proc_name.contains("xray")
+                || proc_name.contains("v2ray")
+            {
+                active_proxy_ips.insert(sock.remote_ip.clone());
+            }
+        }
+    }
+
+    let mut config_paths: Vec<PathBuf> = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let base = PathBuf::from(appdata);
+        config_paths.push(
+            base.join("io.github.clash-verge-rev.clash-verge-rev")
+                .join("clash-verge.yaml"),
+        );
+        config_paths.push(base.join("clash-verge").join("clash-verge.yaml"));
+    }
+    if let Some(home) = home_dir() {
+        config_paths.push(home.join(".config").join("mihomo").join("config.yaml"));
+        config_paths.push(home.join(".config").join("clash").join("config.yaml"));
+    }
+
+    let mut by_host: HashMap<String, (String, String)> = HashMap::new();
+    for path in config_paths {
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for (name, ptype, host) in parse_proxy_nodes_from_yaml(&content) {
+            by_host
+                .entry(host)
+                .and_modify(|(existing_name, _)| {
+                    if name.len() < existing_name.len() {
+                        *existing_name = name.clone();
+                    }
+                })
+                .or_insert((name, ptype));
+        }
+    }
+
+    let mut out: Vec<DiscoveredProxyNode> = by_host
+        .into_iter()
+        .map(|(host, (name, proxy_type))| {
+            let active = active_proxy_ips.contains(&host);
+            let is_raw_ipv4 = host.parse::<std::net::Ipv4Addr>().is_ok();
+            let suggested_key = if is_raw_ipv4 {
+                suggest_cloud_key_for_ip(keys, aws_regions)
+            } else {
+                None
+            };
+            let suggested_host_key_alias = if is_raw_ipv4 {
+                suggest_host_key_alias_for_ip(&host, known_hosts)
+            } else {
+                None
+            };
+            DiscoveredProxyNode {
+                name,
+                proxy_type,
+                host,
+                active,
+                suggested_key,
+                suggested_host_key_alias,
+            }
+        })
+        .collect();
+
+    // 活跃代理节点与直连 IP 自建 VPS 排在最前，方便一键监控。
+    // Rank active proxy endpoints and direct-IP self-hosted VPS nodes first.
+    out.sort_by(|a, b| {
+        let a_ip = a.host.parse::<std::net::IpAddr>().is_ok();
+        let b_ip = b.host.parse::<std::net::IpAddr>().is_ok();
+        b.active
+            .cmp(&a.active)
+            .then_with(|| b_ip.cmp(&a_ip))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out.truncate(8);
+    out
+}
+
+/// 扫描本机 `~/.ssh/config`、`~/.ssh/` 私钥文件、`known_hosts`、活跃 SSH 连接及本地代理节点（全程只读，绝不读取任何密钥正文）。
+/// Inspect `~/.ssh/config`, key filenames, `known_hosts`, active local SSH peers, and local proxy servers read-only (never reading secrets).
 pub fn discover_ssh_config() -> SshDiscoveryReport {
     let ssh_path = resolve_executable(ssh_binary());
     let ssh_available = ssh_path.is_some();
-    let ssh_dir = home_dir().map(|h| h.join(".ssh"));
+    let home = home_dir();
+    let ssh_dir = home.as_ref().map(|h| h.join(".ssh"));
     let (config_path, mut hosts, keys, known_hosts) = match ssh_dir {
         Some(dir) if dir.is_dir() => {
             let cfg_file = dir.join("config");
@@ -502,7 +821,15 @@ pub fn discover_ssh_config() -> SshDiscoveryReport {
         _ => (None, Vec::new(), Vec::new(), Vec::new()),
     };
     hosts.truncate(64);
-    let active_peers = discover_active_ssh_peers();
+    let aws_regions = home
+        .as_ref()
+        .map(|h| h.join(".aws").join("config"))
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|c| parse_aws_config_regions(&c))
+        .unwrap_or_default();
+    let sys_snap = crate::sockets::collect_system().ok();
+    let active_peers = discover_active_ssh_peers(sys_snap.as_ref());
+    let proxy_nodes = discover_proxy_nodes(sys_snap.as_ref(), &keys, &known_hosts, &aws_regions);
     let env_key = ssh_env_key::inspect_env_key_status(DEFAULT_SSH_KEY_ENV_VAR);
     SshDiscoveryReport {
         ssh_available,
@@ -512,6 +839,8 @@ pub fn discover_ssh_config() -> SshDiscoveryReport {
         keys,
         known_hosts,
         active_peers,
+        proxy_nodes,
+        aws_regions,
         env_key,
     }
 }
@@ -3218,5 +3547,69 @@ node_netstat_Tcp_RetransSegs 25
                 f.retrans_total
             );
         }
+    }
+
+    #[test]
+    fn parses_proxy_nodes_without_secrets_and_correlates_cloud_key_and_alias() {
+        let yaml = r#"
+external-controller: 127.0.0.1:9097
+secret: super-secret-never-read
+proxies:
+  - name: "VPS-Reality-443"
+    type: vless
+    server: 3.107.70.164
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+  - { name: "Relay-SG01", type: trojan, server: relay.example.com, password: "nope" }
+  - name: "Local-Test"
+    type: socks5
+    server: 127.0.0.1
+proxy-groups:
+  - name: PROXY
+"#;
+        let nodes = parse_proxy_nodes_from_yaml(yaml);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(
+            nodes[0],
+            (
+                "VPS-Reality-443".to_string(),
+                "vless".to_string(),
+                "3.107.70.164".to_string()
+            )
+        );
+        assert_eq!(
+            nodes[1],
+            (
+                "Relay-SG01".to_string(),
+                "trojan".to_string(),
+                "relay.example.com".to_string()
+            )
+        );
+
+        let regions = parse_aws_config_regions("[profile AWSVPS]\nregion = ap-southeast-2\n");
+        assert_eq!(regions, vec!["ap-southeast-2".to_string()]);
+
+        let keys = vec![
+            SshKeyEntry {
+                name: "id_ed25519".into(),
+                path: "/tmp/id_ed25519".into(),
+            },
+            SshKeyEntry {
+                name: "LightsailDefaultKey-ap-southeast-2.pem".into(),
+                path: "/tmp/LightsailDefaultKey-ap-southeast-2.pem".into(),
+            },
+        ];
+        assert_eq!(
+            suggest_cloud_key_for_ip(&keys, &regions).as_deref(),
+            Some("/tmp/LightsailDefaultKey-ap-southeast-2.pem")
+        );
+        assert_eq!(
+            suggest_host_key_alias_for_ip(
+                "3.107.70.164",
+                &["54.66.111.171".into(), "3.25.239.76".into()]
+            )
+            .as_deref(),
+            Some("3.25.239.76")
+        );
     }
 }

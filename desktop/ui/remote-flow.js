@@ -41,6 +41,8 @@
   let discoveredKeys = [];
   let discoveredKnownHosts = [];
   let discoveredActivePeers = [];
+  let discoveredProxyNodes = [];
+  let discoveredAwsRegions = [];
   let discoveredOnce = false;
   let discoverBusy = false;
   let pollTimer = null;
@@ -363,6 +365,7 @@
     if (!strip) return;
     strip.replaceChildren();
     const saved = readSavedProfiles();
+    const seenHosts = new Set(saved.map(p => p.host));
     let count = 0;
 
     for (const prof of saved) {
@@ -386,8 +389,44 @@
       count++;
     }
 
+    for (const node of discoveredProxyNodes) {
+      if (seenHosts.has(node.host)) continue;
+      seenHosts.add(node.host);
+      const chip = text('button', '', node.active ? 'remote-chip is-active-proxy' : 'remote-chip');
+      chip.type = 'button';
+      const chipLabel = node.name && node.name !== node.host ? `${node.name} · ${node.host}` : node.host;
+      chip.append(
+        text('span', chipLabel),
+        text('span', node.active ? '当前转发节点' : `代理节点${node.proxy_type ? ` · ${node.proxy_type}` : ''}`, 'remote-chip-tag')
+      );
+      chip.title = `从本地代理配置发现：${node.name} (${node.host})${node.suggested_key ? ' · 已匹配本机云私钥' : ''}`;
+      chip.onclick = () => {
+        const nextFields = {
+          host: node.host,
+          port: 22,
+          host_key_alias: node.suggested_host_key_alias || ''
+        };
+        if (node.suggested_key && $('remote-key-picker')) {
+          $('remote-key-picker').value = node.suggested_key;
+        }
+        const keyName = node.suggested_key ? node.suggested_key.split(/[\\/]/).pop() : '';
+        const needEncrypt = Boolean(keyName && !lastEnvKeyStatus?.encrypted_valid);
+        const guide = needEncrypt
+          ? `已载入代理节点 ${node.name}（${node.host}），已匹配私钥 ${keyName}；填写用户名（如 admin / ubuntu）并点「带盐加密写入」即可开始监控。`
+          : `已载入代理节点 ${node.name}（${node.host}）${node.suggested_host_key_alias ? `，已关联指纹别名 ${node.suggested_host_key_alias}` : ''}。`;
+        applyParsedFields(nextFields, guide);
+        if (node.suggested_key && $('remote-key-picker')) {
+          $('remote-key-picker').value = node.suggested_key;
+        }
+      };
+      strip.append(chip);
+      count++;
+    }
+
     for (const h of discoveredHosts) {
-      if (saved.some(p => p.host === h.alias)) continue;
+      if (seenHosts.has(h.alias) || (h.host_name && seenHosts.has(h.host_name))) continue;
+      seenHosts.add(h.alias);
+      if (h.host_name) seenHosts.add(h.host_name);
       const chip = text('button', '', 'remote-chip');
       chip.type = 'button';
       chip.append(text('span', h.alias), text('span', 'ssh config', 'remote-chip-tag'));
@@ -398,13 +437,28 @@
     }
 
     for (const peer of discoveredActivePeers) {
-      if (saved.some(p => p.host === peer.host) || discoveredHosts.some(h => h.host_name === peer.host)) continue;
+      if (seenHosts.has(peer.host)) continue;
+      seenHosts.add(peer.host);
       const chip = text('button', '', 'remote-chip');
       chip.type = 'button';
       chip.append(text('span', `${peer.host}:${peer.port}`), text('span', '活跃 SSH', 'remote-chip-tag'));
       chip.title = `本机当前活跃 SSH 连接（${peer.process || 'TCP :22'}）`;
       chip.onclick = () => applyParsedFields({ host: peer.host, port: peer.port, keepPort: true }, `已填入当前活跃 SSH 目标 ${peer.host}`);
       strip.append(chip);
+      count++;
+    }
+
+    let knownShown = 0;
+    for (const kh of discoveredKnownHosts) {
+      if (knownShown >= 4 || seenHosts.has(kh)) continue;
+      seenHosts.add(kh);
+      const chip = text('button', '', 'remote-chip');
+      chip.type = 'button';
+      chip.append(text('span', kh), text('span', 'known_hosts', 'remote-chip-tag'));
+      chip.title = `来自 ~/.ssh/known_hosts：点击填入 ${kh}`;
+      chip.onclick = () => applyParsedFields({ host: kh, port: 22 }, `已从 known_hosts 填入 ${kh}`);
+      strip.append(chip);
+      knownShown++;
       count++;
     }
 
@@ -516,21 +570,31 @@
     const keys = Array.isArray(report?.keys) ? report.keys : [];
     const knownHosts = Array.isArray(report?.known_hosts) ? report.known_hosts : [];
     const activePeers = Array.isArray(report?.active_peers) ? report.active_peers : [];
+    const proxyNodes = Array.isArray(report?.proxy_nodes) ? report.proxy_nodes : [];
+    const awsRegions = Array.isArray(report?.aws_regions) ? report.aws_regions : [];
     discoveredHosts = hosts;
     discoveredKeys = keys;
     discoveredKnownHosts = knownHosts;
     discoveredActivePeers = activePeers;
+    discoveredProxyNodes = proxyNodes;
+    discoveredAwsRegions = awsRegions;
 
     if (hint) {
       if (!report) {
-        hint.textContent = '正在扫描本机 OpenSSH、私钥与活跃连接…';
+        hint.textContent = '正在扫描本地代理节点、OpenSSH、私钥与活跃连接…';
       } else if (!report.ssh_available) {
         hint.textContent = '未检测到系统 ssh 客户端，可安装 Windows OpenSSH 或改用 Prometheus 模式';
       } else {
-        const parts = [`ssh config ${hosts.length}`];
+        const parts = [];
+        if (proxyNodes.length) {
+          const activeCnt = proxyNodes.filter(n => n.active).length;
+          parts.push(activeCnt ? `代理节点 ${proxyNodes.length}（${activeCnt} 活跃）` : `代理节点 ${proxyNodes.length}`);
+        }
+        parts.push(`ssh config ${hosts.length}`);
         if (keys.length) parts.push(`私钥 ${keys.length}`);
         if (knownHosts.length) parts.push(`known_hosts ${knownHosts.length}`);
         if (activePeers.length) parts.push(`活跃 SSH ${activePeers.length}`);
+        if (awsRegions.length) parts.push(`AWS ${awsRegions[0]}`);
         hint.textContent = `已自动发现：${parts.join(' · ')}`;
       }
     }
@@ -554,7 +618,12 @@
     const dataList = $('remote-known-hosts-list');
     if (dataList) {
       dataList.replaceChildren();
-      const suggestions = [...new Set([...hosts.map(h => h.alias), ...knownHosts, ...activePeers.map(p => p.host)])];
+      const suggestions = [...new Set([
+        ...proxyNodes.map(n => n.host),
+        ...hosts.map(h => h.alias),
+        ...knownHosts,
+        ...activePeers.map(p => p.host)
+      ])];
       for (const item of suggestions) {
         const opt = text('option', '');
         opt.value = item;
@@ -972,7 +1041,15 @@
     }
     const vis = $('remote-visibility-pill');
     if (vis) {
-      vis.textContent = VISIBILITY_LABELS[snap?.flow_visibility || 'idle'] || snap?.flow_visibility || '等待连接';
+      if (statusKey === 'error') {
+        vis.textContent = snap?.target_label ? `连接异常 · ${snap.target_label}` : '连接异常 · 请查看下方提示';
+      } else if (statusKey === 'connecting') {
+        vis.textContent = snap?.target_label ? `正在连接 ${snap.target_label}…` : '正在建立只读采样会话…';
+      } else if (statusKey === 'retrying') {
+        vis.textContent = snap?.target_label ? `连接波动，重试中 · ${snap.target_label}` : '连接波动，正在重试…';
+      } else {
+        vis.textContent = VISIBILITY_LABELS[snap?.flow_visibility || 'idle'] || snap?.flow_visibility || '等待连接';
+      }
     }
 
     const running = Boolean(snap?.running);
@@ -1076,7 +1153,16 @@
     }
     const envVar = ($('remote-key-env')?.value || '').trim();
     const fallbackIdentity = ($('remote-identity')?.value || '').trim();
-    const useEnv = Boolean(envVar && (lastEnvKeyStatus?.encrypted_valid || !fallbackIdentity));
+    const envStatusMatches = lastEnvKeyStatus && lastEnvKeyStatus.env_var === envVar;
+    // 默认变量未配置时不阻断 ssh-agent/config；若变量已设置（含明文）或为自定义变量名则交后端严格校验。
+    // Do not block ssh-agent/config when the default env var is unset; still pass present (incl. plaintext) or custom env vars to backend validation.
+    const useEnv = Boolean(
+      envVar && (
+        (envStatusMatches && (lastEnvKeyStatus.encrypted_valid || lastEnvKeyStatus.present))
+        || (!envStatusMatches && !fallbackIdentity)
+        || (envVar !== 'WIESLER_SSH_KEY_ENC')
+      )
+    );
     return {
       transport: 'ssh_stream',
       host: ($('remote-host')?.value || '').trim(),
