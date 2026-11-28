@@ -13,7 +13,10 @@ use wiesler::{
     config::ControllerConfig,
     diagnostics,
     observer::{LogKind, ObserveOptions, observe},
-    probes::soak::{SoakOptions, run as soak},
+    probes::{
+        soak::{SoakOptions, run as soak},
+        update::{self, UpdateStatus},
+    },
     recorder::{RecordOptions, record},
     store,
 };
@@ -106,6 +109,18 @@ enum Command {
         db: PathBuf,
         #[arg(long)]
         session: String,
+    },
+    /// 检查 GitHub Releases 是否有新版本（只读，不自动下载或覆盖）
+    CheckUpdate {
+        /// 包含预发布版本（pre-release）
+        #[arg(long)]
+        include_prerelease: bool,
+        /// 指定本机回环 HTTP 代理（如 http://127.0.0.1:7897）
+        #[arg(long)]
+        proxy: Option<String>,
+        /// 输出结构化 JSON 供脚本解析
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -344,6 +359,54 @@ async fn main() -> anyhow::Result<()> {
             "{}",
             serde_json::to_string_pretty(&store::replay(&db, &session)?)?
         ),
+        Some(Command::CheckUpdate {
+            include_prerelease,
+            proxy,
+            json,
+        }) => {
+            let result = tokio::task::spawn_blocking(move || {
+                update::check_strict(proxy.as_deref(), include_prerelease)
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("检查更新任务异常中断"))?
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                let channel = if result.prerelease {
+                    "预发布版"
+                } else {
+                    "正式版"
+                };
+                match result.status {
+                    UpdateStatus::UpdateAvailable => {
+                        println!(
+                            "发现新版本：v{} -> {}（{}）",
+                            result.current_version, result.latest_tag, channel
+                        );
+                    }
+                    UpdateStatus::UpToDate => {
+                        println!(
+                            "当前已是最新版本：v{}（远端 {}，{}）",
+                            result.current_version, result.latest_tag, channel
+                        );
+                    }
+                    UpdateStatus::AheadOfLatest => {
+                        println!(
+                            "当前版本高于远端发布：本地 v{}，远端 {}（{}）",
+                            result.current_version, result.latest_tag, channel
+                        );
+                    }
+                }
+                if let Some(published_at) = &result.published_at {
+                    println!("发布时间：{published_at}");
+                }
+                println!("发布页面：{}", result.release_url);
+                if let Some(notes) = &result.notes {
+                    println!("\n更新说明：\n{notes}");
+                }
+            }
+        }
     }
     Ok(())
 }

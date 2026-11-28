@@ -21,6 +21,7 @@ import io.wiesler.android.StudioGraphMode
 import io.wiesler.android.StudioHostGroup
 import io.wiesler.android.StudioSourceFilter
 import io.wiesler.android.SystemLinkSnapshot
+import io.wiesler.android.UpdateCheckResult
 
 enum class WieslerTab(val index: Int, val label: String) {
     HOME(0, "首页"),
@@ -57,6 +58,13 @@ data class EgressUiState(
     val systemError: String? = null,
     val proxy: EgressAddress? = null,
     val proxyError: String? = null
+)
+
+data class UpdateUiState(
+    val busy: Boolean = false,
+    val includePrerelease: Boolean = false,
+    val result: UpdateCheckResult? = null,
+    val error: String? = null
 )
 
 enum class BannerTone {
@@ -157,5 +165,7 @@ data class WieslerUiState(
     // Dialog triggers
     val showControllerDialog: Boolean = false,
     val showExitsDialog: Boolean = false,
-    val showScopeDialog: Boolean = false
+    val showScopeDialog: Boolean = false,
+    // Update check
+    val update: UpdateUiState = UpdateUiState()
 )

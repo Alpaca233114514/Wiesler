@@ -171,6 +171,9 @@ data class WieslerActions(
     val onSetControllerDialog: (Boolean) -> Unit,
     val onSetExitsDialog: (Boolean) -> Unit,
     val onSetScopeDialog: (Boolean) -> Unit,
+    val onCheckUpdate: () -> Unit,
+    val onToggleIncludePrerelease: (Boolean) -> Unit,
+    val onOpenReleaseUrl: (String) -> Unit,
     val onDismissBanner: (Long) -> Unit
 )
 
@@ -301,7 +304,10 @@ fun WieslerAppShell(
                             onToggleExpectProxy = actions.onUpdateExpectProxy,
                             onChangeThemeMode = actions.onChangeThemeMode,
                             onToggleDynamicColor = actions.onToggleDynamicColor,
-                            onOpenScopeDialog = { actions.onSetScopeDialog(true) }
+                            onOpenScopeDialog = { actions.onSetScopeDialog(true) },
+                            onCheckUpdate = actions.onCheckUpdate,
+                            onToggleIncludePrerelease = actions.onToggleIncludePrerelease,
+                            onOpenReleaseUrl = actions.onOpenReleaseUrl
                         )
                     }
                 }
@@ -910,7 +916,8 @@ fun WieslerPreview() {
                 onSaveController = { _, _ -> null }, onDisconnectController = {},
                 onSaveExits = {}, onTogglePulseAnimation = {}, onChangePerformanceMode = {}, onChangeThemeMode = {},
                 onToggleDynamicColor = {}, onSetControllerDialog = {}, onSetExitsDialog = {},
-                onSetScopeDialog = {}, onDismissBanner = {}
+                onSetScopeDialog = {}, onCheckUpdate = {}, onToggleIncludePrerelease = {},
+                onOpenReleaseUrl = {}, onDismissBanner = {}
             )
         )
     }

@@ -658,6 +658,69 @@ test('home dashboard runs progressive quality check, updates power profiles, and
   assert.equal(ui.colorSchemeMeta.content,'light dark');
 });
 
+test('about panel checks updates on demand, opens validated release URL, and handles failures cleanly',async()=>{
+  const calls=[];
+  let mode='available';
+  const ui=setup(async(command,args)=>{
+    calls.push({command,args});
+    if(command==='check_update'){
+      if(mode==='error')throw new Error('GitHub API 触发频率限制');
+      if(mode==='uptodate'){
+        return {
+          current_version:'0.1.1',latest_version:'0.1.1',latest_tag:'v0.1.1',
+          status:'up_to_date',prerelease:false,release_name:'Wiesler v0.1.1',
+          release_url:'https://github.com/Alpaca233114514/Wiesler/releases/tag/v0.1.1',
+          published_at:'2026-11-28T00:00:00Z',notes:'',assets:[],checked_at:1000,via_proxy:false
+        };
+      }
+      return {
+        current_version:'0.1.1',latest_version:'0.2.0',latest_tag:'v0.2.0',
+        status:'update_available',prerelease:Boolean(args.includePrerelease),
+        release_name:'Wiesler v0.2.0',
+        release_url:'https://github.com/Alpaca233114514/Wiesler/releases/tag/v0.2.0',
+        published_at:'2026-11-28T10:00:00Z',
+        notes:'- Add update checker <img src=x>',
+        assets:[{name:'Wiesler-v0.2.0-windows-x64.zip',size:4096,download_url:'https://github.com/Alpaca233114514/Wiesler/releases/download/v0.2.0/Wiesler-v0.2.0-windows-x64.zip'}],
+        checked_at:1000,via_proxy:true
+      };
+    }
+    if(command==='open_release_url')return null;
+    return {...snapshot(0),observed_at:1000,http_status:200};
+  });
+  ui.get('view-settings').onclick();
+  ui.get('settings-tab-about').onclick();
+  assert.ok(!calls.some(c=>c.command==='check_update'));
+  ui.get('update-include-prerelease').checked=true;
+  await ui.get('update-check').onclick();
+  const checkCall=calls.find(c=>c.command==='check_update');
+  assert.equal(checkCall.args.includePrerelease,true);
+  assert.match(ui.get('update-status').textContent,/发现新版本 v0\.2\.0/);
+  assert.equal(ui.get('settings-summary-about').textContent,'有新版本');
+  assert.equal(ui.get('update-details').hidden,false);
+  assert.equal(ui.get('update-open-release').hidden,false);
+  assert.equal(ui.get('update-notes').textContent,'- Add update checker <img src=x>');
+  assert.match(ui.content(ui.get('update-assets')),/Wiesler-v0\.2\.0-windows-x64\.zip/);
+
+  await ui.get('update-open-release').onclick();
+  const openCall=calls.find(c=>c.command==='open_release_url');
+  assert.equal(openCall.args.url,'https://github.com/Alpaca233114514/Wiesler/releases/tag/v0.2.0');
+
+  mode='uptodate';
+  ui.get('update-include-prerelease').checked=false;
+  await ui.get('update-check').onclick();
+  assert.match(ui.get('update-status').textContent,/已是最新版本/);
+  assert.equal(ui.get('settings-summary-about').textContent,'v0.1.1');
+
+  mode='error';
+  await ui.get('update-check').onclick();
+  assert.match(ui.get('update-status').textContent,/检查更新失败：GitHub API 触发频率限制/);
+  assert.equal(ui.get('update-check').disabled,false);
+
+  const previewUi=setup(undefined);
+  await previewUi.get('update-check').onclick();
+  assert.match(previewUi.get('update-status').textContent,/桌面程序/);
+});
+
 async function setupWithSamples(){
   let tick=0;
   const ui=setup(async command=>{
