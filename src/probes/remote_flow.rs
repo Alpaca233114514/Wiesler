@@ -45,6 +45,7 @@ pub struct SshHostEntry {
     pub port: Option<u16>,
     pub identity_file: Option<String>,
     pub proxy_jump: Option<String>,
+    pub host_key_alias: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -68,6 +69,8 @@ pub struct RemoteFlowConfig {
     pub identity_file: String,
     #[serde(default)]
     pub jump_host: String,
+    #[serde(default)]
+    pub host_key_alias: String,
     #[serde(default)]
     pub host_key_policy: HostKeyPolicy,
     #[serde(default)]
@@ -316,6 +319,7 @@ pub fn parse_ssh_config(content: &str) -> Vec<SshHostEntry> {
                         port: None,
                         identity_file: None,
                         proxy_jump: None,
+                        host_key_alias: None,
                     });
                     current_indices.push(entries.len() - 1);
                 }
@@ -338,6 +342,8 @@ pub fn parse_ssh_config(content: &str) -> Vec<SshHostEntry> {
                 entry.identity_file = Some(value.trim_matches('"').to_string());
             } else if key.eq_ignore_ascii_case("proxyjump") && entry.proxy_jump.is_none() {
                 entry.proxy_jump = Some(value.to_string());
+            } else if key.eq_ignore_ascii_case("hostkeyalias") && entry.host_key_alias.is_none() {
+                entry.host_key_alias = Some(value.to_string());
             }
         }
     }
@@ -425,6 +431,7 @@ pub fn validate_config(config: &RemoteFlowConfig) -> Result<RemoteFlowConfig, St
             clean.user = clean.user.trim().to_string();
             clean.identity_file = clean.identity_file.trim().to_string();
             clean.jump_host = clean.jump_host.trim().to_string();
+            clean.host_key_alias = clean.host_key_alias.trim().to_string();
             if !is_safe_host_token(&clean.host) {
                 return Err(
                     "请输入有效的服务器主机名、IP 或 SSH 配置别名（不能以 - 开头或包含空格）"
@@ -442,6 +449,9 @@ pub fn validate_config(config: &RemoteFlowConfig) -> Result<RemoteFlowConfig, St
             }
             if !clean.jump_host.is_empty() && !is_safe_jump_token(&clean.jump_host) {
                 return Err("跳板机（ProxyJump）格式无效".into());
+            }
+            if !clean.host_key_alias.is_empty() && !is_safe_host_token(&clean.host_key_alias) {
+                return Err("HostKeyAlias 格式无效".into());
             }
         }
         RemoteTransport::PrometheusHttp => {
@@ -477,19 +487,21 @@ pub fn validate_metrics_url(url: &str) -> Result<(), String> {
 /// Build a read-only POSIX sh loop streaming kernel interface counters and socket telemetry over one SSH session.
 pub fn build_remote_probe_script(interval_secs: u64) -> String {
     let interval = clamp_interval(interval_secs);
+    // 不在跨 Windows ssh.exe 命令行中依赖双引号包裹含空格变量，避免远端 sh 拆词导致 META 错位。
+    // Avoid double-quoted spaced shell vars across Windows ssh.exe -> remote sh to prevent word splitting.
     format!(
         "H=$(hostname 2>/dev/null || uname -n 2>/dev/null || echo unknown); \
-K=$(uname -sr 2>/dev/null || echo Linux); \
+K=$(uname -r 2>/dev/null || echo Linux); \
 HAS_SS=0; command -v ss >/dev/null 2>&1 && HAS_SS=1; \
 while true; do \
 printf '{FRAME_START}\\n'; \
-printf 'META\\t%s\\t%s\\t' \"$H\" \"$K\"; \
+printf 'META\\t%s\\tLinux_%s\\t' $H $K; \
 cat /proc/uptime 2>/dev/null || echo '0 0'; \
 printf 'SEC:DEV\\n'; \
 cat /proc/net/dev 2>/dev/null; \
 printf 'SEC:SNMP\\n'; \
 cat /proc/net/snmp 2>/dev/null; \
-if [ \"$HAS_SS\" -eq 1 ]; then \
+if [ $HAS_SS -eq 1 ]; then \
 printf 'SEC:SS_TCP\\n'; \
 ss -tinp state established 2>/dev/null || ss -tin state established 2>/dev/null; \
 printf 'SEC:SS_UDP\\n'; \
@@ -528,6 +540,10 @@ pub fn build_ssh_arguments(config: &RemoteFlowConfig) -> Vec<String> {
         "-o".to_string(),
         format!("StrictHostKeyChecking={host_key_mode}"),
     ];
+    if !config.host_key_alias.is_empty() {
+        args.push("-o".to_string());
+        args.push(format!("HostKeyAlias={}", config.host_key_alias));
+    }
     if config.port != 22 {
         args.push("-p".to_string());
         args.push(config.port.to_string());
@@ -912,7 +928,7 @@ pub fn parse_ssh_frame(frame_text: &str, observed_at_ms: u64) -> Result<RawRemot
                 hostname = Some(h.to_string());
             }
             if let Some(k) = parts.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                kernel = Some(k.to_string());
+                kernel = Some(k.replace('_', " "));
             }
             if let Some(up) = parts.get(2)
                 && let Some(secs) = up
@@ -1861,6 +1877,7 @@ Host prod-edge staging-eu
     Port 2222
     IdentityFile "~/.ssh/id_ed25519"
     ProxyJump bastion.example.net
+    HostKeyAlias legacy-edge-ip
 
 Host !ignored-box
     HostName 198.51.100.5
@@ -1873,6 +1890,7 @@ Host !ignored-box
         assert_eq!(hosts[0].port, Some(2222));
         assert_eq!(hosts[0].identity_file.as_deref(), Some("~/.ssh/id_ed25519"));
         assert_eq!(hosts[0].proxy_jump.as_deref(), Some("bastion.example.net"));
+        assert_eq!(hosts[0].host_key_alias.as_deref(), Some("legacy-edge-ip"));
         assert_eq!(hosts[1].alias, "staging-eu");
     }
 
@@ -1885,6 +1903,7 @@ Host !ignored-box
             user: "root".into(),
             identity_file: String::new(),
             jump_host: String::new(),
+            host_key_alias: String::new(),
             host_key_policy: HostKeyPolicy::AcceptNew,
             metrics_url: String::new(),
             interval_secs: 2,
@@ -1898,6 +1917,7 @@ Host !ignored-box
             user: String::new(),
             identity_file: String::new(),
             jump_host: String::new(),
+            host_key_alias: String::new(),
             host_key_policy: HostKeyPolicy::AcceptNew,
             metrics_url: "http://admin:secret@127.0.0.1:9100/metrics".into(),
             interval_secs: 2,
@@ -1908,12 +1928,14 @@ Host !ignored-box
             host: "edge-01.example.net".into(),
             port: 2200,
             user: "ubuntu".into(),
+            host_key_alias: "old-edge-key".into(),
             ..bad_ssh
         };
         let clean = validate_config(&ok_ssh).unwrap();
         let args = build_ssh_arguments(&clean);
         assert!(args.contains(&"BatchMode=yes".to_string()));
         assert!(args.contains(&"StrictHostKeyChecking=accept-new".to_string()));
+        assert!(args.contains(&"HostKeyAlias=old-edge-key".to_string()));
         assert!(args.contains(&"--".to_string()));
         assert!(args.contains(&"ubuntu@edge-01.example.net".to_string()));
         assert!(!args.iter().any(|a| a.contains("StrictHostKeyChecking=no")));
@@ -1968,6 +1990,7 @@ Recv-Q Send-Q Local Address:Port Peer Address:Port Process
             user: "ops".into(),
             identity_file: String::new(),
             jump_host: String::new(),
+            host_key_alias: String::new(),
             host_key_policy: HostKeyPolicy::AcceptNew,
             metrics_url: String::new(),
             interval_secs: 2,
@@ -2098,5 +2121,112 @@ node_netstat_Tcp_RetransSegs 25
         assert_eq!(flows[0].local_port, 443);
         assert_eq!(flows[0].remote_addr, "203.0.113.88");
         assert_eq!(flows[0].remote_port, 50000);
+    }
+
+    #[test]
+    #[ignore = "requires live SSH target via WIESLER_LIVE_SSH_* env vars"]
+    fn live_ssh_stream_acceptance() {
+        let host = std::env::var("WIESLER_LIVE_SSH_HOST").expect("WIESLER_LIVE_SSH_HOST");
+        let user = std::env::var("WIESLER_LIVE_SSH_USER").unwrap_or_default();
+        let identity_file = std::env::var("WIESLER_LIVE_SSH_KEY").unwrap_or_default();
+        let host_key_alias = std::env::var("WIESLER_LIVE_SSH_HOSTKEY_ALIAS").unwrap_or_default();
+        let mut manager = RemoteFlowManager::new();
+        let cfg = RemoteFlowConfig {
+            transport: RemoteTransport::SshStream,
+            host,
+            port: 22,
+            user,
+            identity_file,
+            jump_host: String::new(),
+            host_key_alias,
+            host_key_policy: HostKeyPolicy::Strict,
+            metrics_url: String::new(),
+            interval_secs: 2,
+        };
+        manager.start(cfg).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut snap = manager.snapshot();
+        while Instant::now() < deadline && snap.sample_count < 3 && snap.error.is_none() {
+            thread::sleep(Duration::from_millis(200));
+            snap = manager.snapshot();
+        }
+        let stopped = manager.stop();
+        assert!(snap.error.is_none(), "live ssh error: {:?}", snap.error);
+        assert!(snap.sample_count >= 2, "expected >=2 frames: {snap:?}");
+        assert!(snap.total_rx_bps.is_some());
+        assert!(snap.total_tx_bps.is_some());
+        assert!(!stopped.running);
+
+        let tcp = snap.tcp_summary.as_ref();
+        println!(
+            "LIVE_OK host={:?} kernel={:?} frames={} visibility={} rx_bps={:.1} tx_bps={:.1} rx_total={} tx_total={} estab={:?} med_rtt={:?} retrans_pct={:?} flows={} warn={:?}",
+            snap.hostname,
+            snap.kernel,
+            snap.sample_count,
+            snap.flow_visibility,
+            snap.total_rx_bps.unwrap_or(0.0),
+            snap.total_tx_bps.unwrap_or(0.0),
+            snap.total_rx_bytes,
+            snap.total_tx_bytes,
+            tcp.map(|t| t.established),
+            tcp.and_then(|t| t.median_rtt_ms),
+            tcp.and_then(|t| t.retrans_ratio_pct),
+            snap.flows.len(),
+            snap.warning
+        );
+        for iface in &snap.interfaces {
+            println!(
+                "IF name={} kind={} rx_bps={:.1} tx_bps={:.1} rx_pps={:.1} tx_pps={:.1} rx_bytes={} tx_bytes={} drops={} errs={} drop_d={}",
+                iface.name,
+                iface.kind,
+                iface.rx_bps.unwrap_or(0.0),
+                iface.tx_bps.unwrap_or(0.0),
+                iface.rx_pps.unwrap_or(0.0),
+                iface.tx_pps.unwrap_or(0.0),
+                iface.rx_bytes,
+                iface.tx_bytes,
+                iface.rx_drops + iface.tx_drops,
+                iface.rx_errors + iface.tx_errors,
+                iface.drop_delta
+            );
+        }
+        let inbound_443 = snap.flows.iter().filter(|f| f.local_port == 443).count();
+        let outbound_443 = snap
+            .flows
+            .iter()
+            .filter(|f| f.remote_port == 443 && f.local_port != 443)
+            .count();
+        let ssh_22 = snap.flows.iter().filter(|f| f.local_port == 22).count();
+        let udp_cnt = snap.flows.iter().filter(|f| f.protocol == "UDP").count();
+        println!(
+            "FLOW_BREAKDOWN total={} inbound_443={} outbound_443={} ssh_22={} udp={}",
+            snap.flows.len(),
+            inbound_443,
+            outbound_443,
+            ssh_22,
+            udp_cnt
+        );
+        for f in snap.flows.iter().take(6) {
+            let role = if f.local_port == 443 {
+                "IN:443"
+            } else if f.local_port == 22 {
+                "SSH:22"
+            } else {
+                "OUT"
+            };
+            println!(
+                "TOP_FLOW role={} proto={} lport={} rport={} rx_bps={:?} tx_bps={:?} rx_b={:?} tx_b={:?} rtt={:?} retrans={:?}",
+                role,
+                f.protocol,
+                f.local_port,
+                f.remote_port,
+                f.rx_bps.map(|v| v.round()),
+                f.tx_bps.map(|v| v.round()),
+                f.rx_bytes,
+                f.tx_bytes,
+                f.rtt_ms,
+                f.retrans_total
+            );
+        }
     }
 }

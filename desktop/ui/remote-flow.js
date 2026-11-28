@@ -92,6 +92,7 @@
         user: $('remote-user')?.value?.trim() || '',
         identity_file: $('remote-identity')?.value?.trim() || '',
         jump_host: $('remote-jump')?.value?.trim() || '',
+        host_key_alias: $('remote-hostkey-alias')?.value?.trim() || '',
         host_key_policy: $('remote-hostkey')?.value || 'accept_new',
         interval_secs: Number($('remote-interval')?.value) || 2,
         metrics_url: $('remote-metrics-url')?.value?.trim() || '',
@@ -109,6 +110,7 @@
     if (prefs.user && $('remote-user')) $('remote-user').value = prefs.user;
     if (prefs.identity_file && $('remote-identity')) $('remote-identity').value = prefs.identity_file;
     if (prefs.jump_host && $('remote-jump')) $('remote-jump').value = prefs.jump_host;
+    if (prefs.host_key_alias && $('remote-hostkey-alias')) $('remote-hostkey-alias').value = prefs.host_key_alias;
     if (prefs.host_key_policy && $('remote-hostkey')) $('remote-hostkey').value = prefs.host_key_policy;
     if (prefs.interval_secs && $('remote-interval')) $('remote-interval').value = String(prefs.interval_secs);
     if (prefs.metrics_url && $('remote-metrics-url')) $('remote-metrics-url').value = prefs.metrics_url;
@@ -274,6 +276,7 @@
     if ($('remote-user')) $('remote-user').value = entry.user || '';
     if ($('remote-identity')) $('remote-identity').value = entry.identity_file || '';
     if ($('remote-jump')) $('remote-jump').value = entry.proxy_jump || '';
+    if ($('remote-hostkey-alias')) $('remote-hostkey-alias').value = entry.host_key_alias || '';
     validateField($('remote-host'));
     validateField($('remote-port'));
     savePrefs();
@@ -632,6 +635,7 @@
         user: '',
         identity_file: '',
         jump_host: '',
+        host_key_alias: '',
         host_key_policy: 'accept_new',
         metrics_url: ($('remote-metrics-url')?.value || '').trim(),
         interval_secs: Number($('remote-prom-interval')?.value) || 2
@@ -644,6 +648,7 @@
       user: ($('remote-user')?.value || '').trim(),
       identity_file: ($('remote-identity')?.value || '').trim(),
       jump_host: ($('remote-jump')?.value || '').trim(),
+      host_key_alias: ($('remote-hostkey-alias')?.value || '').trim(),
       host_key_policy: $('remote-hostkey')?.value === 'strict' ? 'strict' : 'accept_new',
       metrics_url: '',
       interval_secs: Number($('remote-interval')?.value) || 2

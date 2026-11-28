@@ -135,7 +135,7 @@ test('ssh config discovery populates presets and applies host details cleanly', 
         ssh_path: 'C:\\Windows\\System32\\OpenSSH\\ssh.exe',
         config_path: 'C:\\Users\\demo\\.ssh\\config',
         hosts: [
-          { alias: 'prod-hk', host_name: '203.0.113.10', user: 'ops', port: 2222, identity_file: '~/.ssh/id_ed25519', proxy_jump: 'bastion' }
+          { alias: 'prod-hk', host_name: '203.0.113.10', user: 'ops', port: 2222, identity_file: '~/.ssh/id_ed25519', proxy_jump: 'bastion', host_key_alias: 'legacy-hk' }
         ]
       };
     }
@@ -156,6 +156,7 @@ test('ssh config discovery populates presets and applies host details cleanly', 
   assert.equal(ui.get('remote-user').value, 'ops');
   assert.equal(ui.get('remote-identity').value, '~/.ssh/id_ed25519');
   assert.equal(ui.get('remote-jump').value, 'bastion');
+  assert.equal(ui.get('remote-hostkey-alias').value, 'legacy-hk');
 });
 
 test('validation rejects option-like SSH hosts and credential URLs before invoking backend', async () => {

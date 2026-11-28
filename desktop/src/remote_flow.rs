@@ -103,6 +103,7 @@ mod tests {
             user: String::new(),
             identity_file: String::new(),
             jump_host: String::new(),
+            host_key_alias: String::new(),
             host_key_policy: HostKeyPolicy::AcceptNew,
             metrics_url: format!("http://{addr}/metrics"),
             interval_secs: 1,

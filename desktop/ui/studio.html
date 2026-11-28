@@ -510,6 +510,11 @@
                     <input id="remote-jump" spellcheck="false" placeholder="bastion.example.net">
                   </div>
                   <div class="remote-field">
+                    <label for="remote-hostkey-alias">HostKeyAlias（可选）</label>
+                    <span class="remote-field-hint">换绑静态 IP 后复用同实例已信任指纹</span>
+                    <input id="remote-hostkey-alias" spellcheck="false" placeholder="例如旧 IP 或实例别名">
+                  </div>
+                  <div class="remote-field">
                     <label for="remote-hostkey">主机指纹校验</label>
                     <span class="remote-field-hint">严禁跳过指纹校验</span>
                     <select id="remote-hostkey">
