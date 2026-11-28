@@ -47,6 +47,7 @@
   let pollBusy = false;
   let generation = 0;
   let latestSnapshot = null;
+  let lastEnvKeyStatus = null;
   let isActiveView = false;
   const PROFILES_KEY = 'wiesler.remoteFlow.profiles';
   const changeListeners = new Set();
@@ -101,6 +102,7 @@
         port: Number($('remote-port')?.value) || 22,
         user: $('remote-user')?.value?.trim() || '',
         identity_file: $('remote-identity')?.value?.trim() || '',
+        identity_env_var: $('remote-key-env')?.value?.trim() || '',
         jump_host: $('remote-jump')?.value?.trim() || '',
         host_key_alias: $('remote-hostkey-alias')?.value?.trim() || '',
         host_key_policy: $('remote-hostkey')?.value || 'accept_new',
@@ -119,6 +121,7 @@
     if (prefs.port && $('remote-port')) $('remote-port').value = String(prefs.port);
     if (prefs.user && $('remote-user')) $('remote-user').value = prefs.user;
     if (prefs.identity_file && $('remote-identity')) $('remote-identity').value = prefs.identity_file;
+    if (typeof prefs.identity_env_var === 'string' && $('remote-key-env')) $('remote-key-env').value = prefs.identity_env_var;
     if (prefs.jump_host && $('remote-jump')) $('remote-jump').value = prefs.jump_host;
     if (prefs.host_key_alias && $('remote-hostkey-alias')) $('remote-hostkey-alias').value = prefs.host_key_alias;
     if (prefs.host_key_policy && $('remote-hostkey')) $('remote-hostkey').value = prefs.host_key_policy;
@@ -340,6 +343,7 @@
     else if ($('remote-port') && !fields.keepPort) $('remote-port').value = '22';
     if (fields.user != null && $('remote-user')) $('remote-user').value = fields.user;
     if (fields.identity_file != null && $('remote-identity')) $('remote-identity').value = fields.identity_file;
+    if (fields.identity_env_var != null && $('remote-key-env')) $('remote-key-env').value = fields.identity_env_var;
     if (fields.jump_host != null && $('remote-jump')) $('remote-jump').value = fields.jump_host;
     if (fields.host_key_alias != null && $('remote-hostkey-alias')) $('remote-hostkey-alias').value = fields.host_key_alias;
     if (fields.host_key_policy && $('remote-hostkey')) $('remote-hostkey').value = fields.host_key_policy;
@@ -418,6 +422,7 @@
       port: cfg.port,
       user: cfg.user,
       identity_file: cfg.identity_file,
+      identity_env_var: cfg.identity_env_var,
       jump_host: cfg.jump_host,
       host_key_alias: cfg.host_key_alias,
       host_key_policy: cfg.host_key_policy,
@@ -428,6 +433,79 @@
     renderServerChips();
     if ($('remote-feedback')) {
       $('remote-feedback').replaceChildren(text('p', `已保存快捷服务器 ${prof.user ? `${prof.user}@` : ''}${prof.host}`, 'panel-sub'));
+    }
+  }
+
+  function renderEnvKeyStatus(status) {
+    lastEnvKeyStatus = status || null;
+    const el = $('remote-env-key-status');
+    if (!el) return;
+    if (!status) {
+      el.textContent = '仅接受 wiesler-dpapi-v1 带盐密文，明文私钥将被拒绝';
+      el.setAttribute('data-tone', 'neutral');
+      return;
+    }
+    el.textContent = status.detail || '';
+    el.setAttribute('data-tone', status.encrypted_valid ? 'ok' : status.plaintext_rejected ? 'danger' : 'neutral');
+  }
+
+  async function checkEnvKeyStatus() {
+    if (!invoke) return null;
+    const envVar = ($('remote-key-env')?.value || '').trim();
+    if (!envVar) {
+      renderEnvKeyStatus({
+        env_var: '',
+        present: false,
+        encrypted_valid: false,
+        plaintext_rejected: false,
+        detail: '环境变量已留空，将改用 ssh-agent 或下方备用私钥路径'
+      });
+      return null;
+    }
+    try {
+      const st = await invoke('remote_check_env_key', { envVar });
+      renderEnvKeyStatus(st);
+      return st;
+    } catch (error) {
+      renderEnvKeyStatus({
+        env_var: envVar,
+        present: false,
+        encrypted_valid: false,
+        plaintext_rejected: false,
+        detail: `检查环境变量失败：${error?.message || String(error)}`
+      });
+      return null;
+    }
+  }
+
+  async function encryptSelectedKeyToEnv() {
+    if (!invoke) return;
+    const keyPath = ($('remote-key-picker')?.value || $('remote-identity')?.value || '').trim();
+    const envVar = ($('remote-key-env')?.value || 'WIESLER_SSH_KEY_ENC').trim() || 'WIESLER_SSH_KEY_ENC';
+    if (!keyPath) {
+      if ($('remote-feedback')) {
+        $('remote-feedback').replaceChildren(text('p', '请先在下拉框选择一把本机私钥文件，再点击带盐加密写入。', 'remote-warn-banner'));
+      }
+      return;
+    }
+    const persistUserEnv = $('remote-persist-env') ? Boolean($('remote-persist-env').checked) : true;
+    if ($('remote-encrypt-to-env')) $('remote-encrypt-to-env').disabled = true;
+    try {
+      const st = await invoke('remote_encrypt_key_to_env', { keyPath, envVar, persistUserEnv });
+      if ($('remote-key-env')) $('remote-key-env').value = st.env_var || envVar;
+      // 加密入环境变量后清空明文路径字段，默认优先走环境变量加载。
+      if ($('remote-identity')) $('remote-identity').value = '';
+      renderEnvKeyStatus(st);
+      savePrefs();
+      if ($('remote-feedback')) {
+        $('remote-feedback').replaceChildren(text('p', st.detail, 'panel-sub'));
+      }
+    } catch (error) {
+      if ($('remote-feedback')) {
+        $('remote-feedback').replaceChildren(text('p', String(error?.message || error), 'remote-error-banner'));
+      }
+    } finally {
+      if ($('remote-encrypt-to-env')) $('remote-encrypt-to-env').disabled = false;
     }
   }
 
@@ -496,6 +574,12 @@
         select.append(opt);
       }
       select.disabled = hosts.length === 0;
+    }
+    if (report?.env_key) {
+      const currentEnv = ($('remote-key-env')?.value || '').trim();
+      if (!currentEnv || currentEnv === report.env_key.env_var) {
+        renderEnvKeyStatus(report.env_key);
+      }
     }
     renderServerChips();
   }
@@ -982,6 +1066,7 @@
         port: 22,
         user: '',
         identity_file: '',
+        identity_env_var: '',
         jump_host: '',
         host_key_alias: '',
         host_key_policy: 'accept_new',
@@ -989,12 +1074,16 @@
         interval_secs: Number($('remote-prom-interval')?.value) || 2
       };
     }
+    const envVar = ($('remote-key-env')?.value || '').trim();
+    const fallbackIdentity = ($('remote-identity')?.value || '').trim();
+    const useEnv = Boolean(envVar && (lastEnvKeyStatus?.encrypted_valid || !fallbackIdentity));
     return {
       transport: 'ssh_stream',
       host: ($('remote-host')?.value || '').trim(),
       port: Number($('remote-port')?.value) || 22,
       user: ($('remote-user')?.value || '').trim(),
-      identity_file: ($('remote-identity')?.value || '').trim(),
+      identity_file: useEnv ? '' : fallbackIdentity,
+      identity_env_var: useEnv ? envVar : '',
       jump_host: ($('remote-jump')?.value || '').trim(),
       host_key_alias: ($('remote-hostkey-alias')?.value || '').trim(),
       host_key_policy: $('remote-hostkey')?.value === 'strict' ? 'strict' : 'accept_new',
@@ -1074,8 +1163,17 @@
     }
     if ($('remote-key-picker')) {
       $('remote-key-picker').onchange = () => {
-        if ($('remote-identity')) $('remote-identity').value = $('remote-key-picker').value || '';
+        if ($('remote-identity') && !$('remote-key-env')?.value?.trim()) {
+          $('remote-identity').value = $('remote-key-picker').value || '';
+        }
         savePrefs();
+      };
+    }
+    if ($('remote-encrypt-to-env')) $('remote-encrypt-to-env').onclick = encryptSelectedKeyToEnv;
+    if ($('remote-key-env')) {
+      $('remote-key-env').onchange = () => {
+        savePrefs();
+        checkEnvKeyStatus();
       };
     }
     if ($('remote-identity')) {

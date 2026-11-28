@@ -519,11 +519,9 @@
 
               <div class="remote-input-grid remote-row2-grid">
                 <div class="remote-field">
-                  <label for="remote-key-picker">本机私钥（自动扫描 ~/.ssh）</label>
-                  <span class="remote-field-hint">一键选用本机 .pem / id_* 私钥，留空走 ssh-agent</span>
-                  <select id="remote-key-picker" aria-label="自动发现的本机 SSH 私钥">
-                    <option value="">自动（ssh-agent / 默认私钥）</option>
-                  </select>
+                  <label for="remote-key-env">私钥环境变量（强制带盐加密）</label>
+                  <span id="remote-env-key-status" class="remote-field-hint">仅接受 wiesler-dpapi-v1 带盐密文，明文私钥将被拒绝</span>
+                  <input id="remote-key-env" spellcheck="false" autocomplete="off" value="WIESLER_SSH_KEY_ENC" placeholder="例如 WIESLER_SSH_KEY_ENC（留空走 ssh-agent）">
                 </div>
 
                 <div class="remote-field">
@@ -532,15 +530,27 @@
                   <input id="remote-hostkey-alias" list="remote-known-hosts-list" spellcheck="false" placeholder="留空按当前地址校验，或从下拉选旧 IP">
                 </div>
               </div>
+
+              <div class="remote-env-import-bar">
+                <label for="remote-key-picker" class="remote-quick-label">本机私钥加密入环境</label>
+                <select id="remote-key-picker" aria-label="选择待加密写入环境变量的本机私钥">
+                  <option value="">选择 ~/.ssh/ 下的私钥文件…</option>
+                </select>
+                <label class="remote-inline-check">
+                  <input id="remote-persist-env" type="checkbox" checked>
+                  <span>持久化到用户环境</span>
+                </label>
+                <button id="remote-encrypt-to-env" type="button" class="btn-subtle remote-refresh-btn">带盐加密写入</button>
+              </div>
               <datalist id="remote-known-hosts-list"></datalist>
 
               <details class="controller-advanced remote-advanced">
-                <summary>更多 SSH 选项（手动私钥路径、跳板机与指纹策略）</summary>
+                <summary>更多 SSH 选项（备用本地私钥路径、跳板机与指纹策略）</summary>
                 <div class="remote-input-grid remote-advanced-grid">
                   <div class="remote-field">
-                    <label for="remote-identity">手动私钥路径（可选）</label>
-                    <span class="remote-field-hint">上方下拉选择时会自动同步到此处</span>
-                    <input id="remote-identity" spellcheck="false" placeholder="C:\Users\you\.ssh\id_ed25519">
+                    <label for="remote-identity">备用私钥路径（环境变量留空时生效）</label>
+                    <span class="remote-field-hint">推荐优先使用上方带盐加密环境变量</span>
+                    <input id="remote-identity" spellcheck="false" placeholder="留空时由环境变量或 ssh-agent 提供">
                   </div>
                   <div class="remote-field">
                     <label for="remote-jump">跳板机 ProxyJump（可选）</label>

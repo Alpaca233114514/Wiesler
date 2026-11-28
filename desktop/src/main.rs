@@ -121,6 +121,8 @@ fn main() {
             commands::diagnose,
             packet_loss::ping,
             remote_flow::remote_discover_ssh_hosts,
+            remote_flow::remote_encrypt_key_to_env,
+            remote_flow::remote_check_env_key,
             remote_flow::remote_flow_start,
             remote_flow::remote_flow_snapshot,
             remote_flow::remote_flow_stop,

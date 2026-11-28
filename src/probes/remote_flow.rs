@@ -1,3 +1,4 @@
+use crate::probes::ssh_env_key::{self, DEFAULT_SSH_KEY_ENV_VAR, EnvKeyStatus, EphemeralKeyGuard};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
@@ -70,6 +71,7 @@ pub struct SshDiscoveryReport {
     pub keys: Vec<SshKeyEntry>,
     pub known_hosts: Vec<String>,
     pub active_peers: Vec<ActiveSshPeer>,
+    pub env_key: EnvKeyStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,6 +85,8 @@ pub struct RemoteFlowConfig {
     pub user: String,
     #[serde(default)]
     pub identity_file: String,
+    #[serde(default)]
+    pub identity_env_var: String,
     #[serde(default)]
     pub jump_host: String,
     #[serde(default)]
@@ -499,6 +503,7 @@ pub fn discover_ssh_config() -> SshDiscoveryReport {
     };
     hosts.truncate(64);
     let active_peers = discover_active_ssh_peers();
+    let env_key = ssh_env_key::inspect_env_key_status(DEFAULT_SSH_KEY_ENV_VAR);
     SshDiscoveryReport {
         ssh_available,
         ssh_path,
@@ -507,6 +512,7 @@ pub fn discover_ssh_config() -> SshDiscoveryReport {
         keys,
         known_hosts,
         active_peers,
+        env_key,
     }
 }
 
@@ -653,6 +659,7 @@ pub fn validate_config(config: &RemoteFlowConfig) -> Result<RemoteFlowConfig, St
             clean.host = clean.host.trim().to_string();
             clean.user = clean.user.trim().to_string();
             clean.identity_file = clean.identity_file.trim().to_string();
+            clean.identity_env_var = clean.identity_env_var.trim().to_string();
             clean.jump_host = clean.jump_host.trim().to_string();
             clean.host_key_alias = clean.host_key_alias.trim().to_string();
             if !is_safe_host_token(&clean.host) {
@@ -669,6 +676,9 @@ pub fn validate_config(config: &RemoteFlowConfig) -> Result<RemoteFlowConfig, St
             }
             if !clean.identity_file.is_empty() && !is_safe_identity_path(&clean.identity_file) {
                 return Err("私钥文件路径无效".into());
+            }
+            if !clean.identity_env_var.is_empty() {
+                ssh_env_key::validate_env_var_name(&clean.identity_env_var)?;
             }
             if !clean.jump_host.is_empty() && !is_safe_jump_token(&clean.jump_host) {
                 return Err("跳板机（ProxyJump）格式无效".into());
@@ -2387,6 +2397,7 @@ fn fetch_prometheus_text(url: &str) -> Result<String, String> {
 struct ActiveWorker {
     stop_flag: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
+    ephemeral_key: Arc<Mutex<Option<EphemeralKeyGuard>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -2398,6 +2409,11 @@ impl ActiveWorker {
         {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Ok(mut key_guard) = self.ephemeral_key.lock()
+            && let Some(mut k) = key_guard.take()
+        {
+            k.burn();
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -2419,6 +2435,7 @@ pub struct RemoteFlowManager {
 
 impl RemoteFlowManager {
     pub fn new() -> Self {
+        ssh_env_key::sweep_stale_ephemeral_keys();
         Self {
             engine: Arc::new(Mutex::new(RemoteFlowEngine::new())),
             worker: None,
@@ -2453,10 +2470,32 @@ impl RemoteFlowManager {
         }
         let stop_flag = Arc::new(AtomicBool::new(false));
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let ephem_slot: Arc<Mutex<Option<EphemeralKeyGuard>>> = Arc::new(Mutex::new(None));
         let engine_ref = Arc::clone(&self.engine);
 
         let handle = match config.transport {
             RemoteTransport::SshStream => {
+                // 若指定环境变量私钥，强制校验带盐 DPAPI 密文并短暂落地仅所有者可读临时文件，握手首帧后立即覆零销毁。
+                // When identity_env_var is set, decrypt salted DPAPI env key into an owner-only ephemeral file and burn on first frame.
+                let mut effective_cfg = config.clone();
+                if !config.identity_env_var.is_empty() {
+                    let guard = ssh_env_key::materialize_env_key(&config.identity_env_var)
+                        .inspect_err(|err| {
+                            if let Ok(mut eng) = self.engine.lock() {
+                                eng.mark_error(err.clone(), false);
+                            }
+                        })?;
+                    let ephem_path = guard
+                        .path()
+                        .ok_or_else(|| "临时私钥路径无效".to_string())?
+                        .display()
+                        .to_string();
+                    effective_cfg.identity_file = ephem_path;
+                    if let Ok(mut slot) = ephem_slot.lock() {
+                        *slot = Some(guard);
+                    }
+                }
+
                 let mut cmd = Command::new(ssh_binary());
                 #[cfg(windows)]
                 {
@@ -2464,12 +2503,17 @@ impl RemoteFlowManager {
                     cmd.creation_flags(0x08000000);
                 }
                 let mut child = cmd
-                    .args(build_ssh_arguments(&config))
+                    .args(build_ssh_arguments(&effective_cfg))
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
                     .map_err(|e| {
+                        if let Ok(mut slot) = ephem_slot.lock()
+                            && let Some(mut k) = slot.take()
+                        {
+                            k.burn();
+                        }
                         if let Ok(mut eng) = self.engine.lock() {
                             eng.mark_error(format!("无法启动系统 OpenSSH 客户端：{e}"), false);
                         }
@@ -2487,7 +2531,15 @@ impl RemoteFlowManager {
 
                 let stop_reader = Arc::clone(&stop_flag);
                 let child_for_wait = Arc::clone(&child_slot);
+                let ephem_for_reader = Arc::clone(&ephem_slot);
                 thread::spawn(move || {
+                    let burn_ephem = |slot: &Arc<Mutex<Option<EphemeralKeyGuard>>>| {
+                        if let Ok(mut guard) = slot.lock()
+                            && let Some(mut k) = guard.take()
+                        {
+                            k.burn();
+                        }
+                    };
                     let stderr_handle = stderr.map(|mut err_pipe| {
                         thread::spawn(move || {
                             let mut buf = Vec::new();
@@ -2512,6 +2564,8 @@ impl RemoteFlowManager {
                             Ok(_) => {
                                 let trimmed = line.trim_end_matches(['\r', '\n']);
                                 if trimmed == FRAME_START {
+                                    // 收到首帧即说明 SSH 认证已完成，立即覆零销毁临时私钥文件。
+                                    burn_ephem(&ephem_for_reader);
                                     in_frame = true;
                                     frame_buf.clear();
                                 } else if trimmed == FRAME_END {
@@ -2541,6 +2595,7 @@ impl RemoteFlowManager {
                         }
                     }
 
+                    burn_ephem(&ephem_for_reader);
                     let exit_code = child_for_wait
                         .lock()
                         .ok()
@@ -2599,6 +2654,7 @@ impl RemoteFlowManager {
         self.worker = Some(ActiveWorker {
             stop_flag,
             child: child_slot,
+            ephemeral_key: ephem_slot,
             thread: Some(handle),
         });
         Ok(self.snapshot())
@@ -2665,6 +2721,7 @@ Host !ignored-box
             port: 22,
             user: "root".into(),
             identity_file: String::new(),
+            identity_env_var: String::new(),
             jump_host: String::new(),
             host_key_alias: String::new(),
             host_key_policy: HostKeyPolicy::AcceptNew,
@@ -2679,6 +2736,7 @@ Host !ignored-box
             port: 22,
             user: String::new(),
             identity_file: String::new(),
+            identity_env_var: String::new(),
             jump_host: String::new(),
             host_key_alias: String::new(),
             host_key_policy: HostKeyPolicy::AcceptNew,
@@ -2752,6 +2810,7 @@ Recv-Q Send-Q Local Address:Port Peer Address:Port Process
             port: 22,
             user: "ops".into(),
             identity_file: String::new(),
+            identity_env_var: String::new(),
             jump_host: String::new(),
             host_key_alias: String::new(),
             host_key_policy: HostKeyPolicy::AcceptNew,
@@ -2897,6 +2956,7 @@ node_netstat_Tcp_RetransSegs 25
             port: 22,
             user: "admin".into(),
             identity_file: String::new(),
+            identity_env_var: String::new(),
             jump_host: String::new(),
             host_key_alias: String::new(),
             host_key_policy: HostKeyPolicy::Strict,
@@ -3018,7 +3078,22 @@ node_netstat_Tcp_RetransSegs 25
     fn live_ssh_stream_acceptance() {
         let host = std::env::var("WIESLER_LIVE_SSH_HOST").expect("WIESLER_LIVE_SSH_HOST");
         let user = std::env::var("WIESLER_LIVE_SSH_USER").unwrap_or_default();
-        let identity_file = std::env::var("WIESLER_LIVE_SSH_KEY").unwrap_or_default();
+        let mut identity_file = std::env::var("WIESLER_LIVE_SSH_KEY").unwrap_or_default();
+        let mut identity_env_var = std::env::var("WIESLER_LIVE_SSH_KEY_ENV").unwrap_or_default();
+        // 若指定 WIESLER_LIVE_SSH_USE_SALTED_ENV=1，则在测试进程内用随机盐+DPAPI加密私钥进环境变量，验证零明文路径握手与阅后即焚。
+        if std::env::var("WIESLER_LIVE_SSH_USE_SALTED_ENV")
+            .ok()
+            .as_deref()
+            == Some("1")
+            && !identity_file.is_empty()
+        {
+            let var_name = "WIESLER_LIVE_SALTED_KEY_TEST";
+            let status = ssh_env_key::encrypt_file_to_env(&identity_file, var_name, false)
+                .expect("salted DPAPI encrypt");
+            assert!(status.encrypted_valid);
+            identity_file.clear();
+            identity_env_var = var_name.to_string();
+        }
         let host_key_alias = std::env::var("WIESLER_LIVE_SSH_HOSTKEY_ALIAS").unwrap_or_default();
         let mut manager = RemoteFlowManager::new();
         let cfg = RemoteFlowConfig {
@@ -3027,6 +3102,7 @@ node_netstat_Tcp_RetransSegs 25
             port: 22,
             user,
             identity_file,
+            identity_env_var,
             jump_host: String::new(),
             host_key_alias,
             host_key_policy: HostKeyPolicy::Strict,

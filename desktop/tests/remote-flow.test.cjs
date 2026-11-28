@@ -141,12 +141,32 @@ test('ssh config discovery populates presets, key picker, known_hosts, active pe
           { name: 'Lightsail.pem', path: 'C:\\Users\\demo\\.ssh\\Lightsail.pem' }
         ],
         known_hosts: ['3.25.239.76'],
-        active_peers: [{ host: '198.51.100.7', port: 22, process: 'ssh.exe' }]
+        active_peers: [{ host: '198.51.100.7', port: 22, process: 'ssh.exe' }],
+        env_key: {
+          env_var: 'WIESLER_SSH_KEY_ENC',
+          present: false,
+          encrypted_valid: false,
+          plaintext_rejected: false,
+          persisted_user_env: false,
+          detail: '未检测到环境变量 WIESLER_SSH_KEY_ENC'
+        }
+      };
+    }
+    if (cmd === 'remote_encrypt_key_to_env') {
+      return {
+        env_var: args.envVar,
+        present: true,
+        encrypted_valid: true,
+        plaintext_rejected: false,
+        persisted_user_env: args.persistUserEnv,
+        detail: `已就绪：${args.envVar} 校验通过（32 字节随机盐 + Windows DPAPI）`
       };
     }
     throw new Error(`unexpected ${cmd}`);
   });
 
+  ui.get('remote-key-env').value = 'WIESLER_SSH_KEY_ENC';
+  ui.get('remote-persist-env').checked = true;
   ui.window.RemoteFlowUI.onViewActivated();
   await flush();
   assert.equal(calls.length, 1);
@@ -156,6 +176,15 @@ test('ssh config discovery populates presets, key picker, known_hosts, active pe
   assert.equal(ui.get('remote-key-picker').children.length, 2);
   assert.ok(ui.get('remote-known-hosts-list').children.length >= 2);
   assert.equal(ui.get('remote-server-chips').children.length, 2);
+
+  // Encrypt selected local key into salted DPAPI environment variable
+  ui.get('remote-key-picker').value = 'C:\\Users\\demo\\.ssh\\Lightsail.pem';
+  await ui.get('remote-encrypt-to-env').onclick();
+  assert.equal(calls[1].cmd, 'remote_encrypt_key_to_env');
+  assert.equal(calls[1].args.envVar, 'WIESLER_SSH_KEY_ENC');
+  assert.equal(calls[1].args.persistUserEnv, true);
+  assert.equal(ui.get('remote-identity').value, '');
+  assert.equal(ui.get('remote-env-key-status').getAttribute('data-tone'), 'ok');
 
   ui.get('remote-ssh-preset').value = 'prod-hk';
   ui.get('remote-ssh-preset').onchange();

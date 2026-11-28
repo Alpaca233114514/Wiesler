@@ -3126,6 +3126,40 @@ details[open] > summary::after {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+.remote-env-import-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 8px 12px;
+  background: var(--surface-inset);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+
+.remote-env-import-bar select {
+  flex: 1 1 200px;
+  min-inline-size: 160px;
+}
+
+.remote-inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+#remote-env-key-status[data-tone="ok"] {
+  color: var(--mint);
+}
+
+#remote-env-key-status[data-tone="danger"] {
+  color: var(--danger);
+}
+
 .remote-advanced-grid {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   margin-top: 10px;

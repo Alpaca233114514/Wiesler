@@ -1,7 +1,10 @@
 use std::sync::{Arc, Mutex};
-use wiesler::probes::remote_flow::{
-    RemoteFlowConfig, RemoteFlowManager, RemoteFlowSnapshot, SshDiscoveryReport,
-    discover_ssh_config,
+use wiesler::probes::{
+    remote_flow::{
+        RemoteFlowConfig, RemoteFlowManager, RemoteFlowSnapshot, SshDiscoveryReport,
+        discover_ssh_config,
+    },
+    ssh_env_key::{EnvKeyStatus, encrypt_file_to_env, inspect_env_key_status},
 };
 
 pub struct State(pub Arc<Mutex<RemoteFlowManager>>);
@@ -17,6 +20,26 @@ pub async fn remote_discover_ssh_hosts() -> Result<SshDiscoveryReport, String> {
     tauri::async_runtime::spawn_blocking(discover_ssh_config)
         .await
         .map_err(|_| "扫描本机 SSH 配置失败".to_string())
+}
+
+#[tauri::command]
+pub async fn remote_encrypt_key_to_env(
+    key_path: String,
+    env_var: String,
+    persist_user_env: bool,
+) -> Result<EnvKeyStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        encrypt_file_to_env(&key_path, &env_var, persist_user_env)
+    })
+    .await
+    .map_err(|_| "加密私钥写入环境变量任务失败".to_string())?
+}
+
+#[tauri::command]
+pub async fn remote_check_env_key(env_var: String) -> Result<EnvKeyStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_env_key_status(&env_var))
+        .await
+        .map_err(|_| "检查私钥环境变量失败".to_string())
 }
 
 #[tauri::command]
@@ -102,6 +125,7 @@ mod tests {
             port: 22,
             user: String::new(),
             identity_file: String::new(),
+            identity_env_var: String::new(),
             jump_host: String::new(),
             host_key_alias: String::new(),
             host_key_policy: HostKeyPolicy::AcceptNew,
