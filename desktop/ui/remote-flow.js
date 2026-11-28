@@ -1,0 +1,782 @@
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const invoke = window.__TAURI__?.core?.invoke;
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const STORAGE_KEY = 'wiesler.remoteFlow.prefs';
+  const M = window.StudioModel;
+
+  const text = (tag, content, cls) => {
+    const el = document.createElement(tag);
+    el.textContent = content;
+    if (cls) el.className = cls;
+    return el;
+  };
+  const svg = (tag, attrs = {}) => {
+    const el = document.createElementNS(svgNS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    return el;
+  };
+  const bytes = n => {
+    if (n == null || !Number.isFinite(n)) return '—';
+    if (M?.bytes) return M.bytes(n);
+    const i = Math.min(3, Math.floor(Math.log(Math.max(1, n)) / Math.log(1024)));
+    return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${['B', 'KB', 'MB', 'GB'][i]}`;
+  };
+  const formatRate = v => (v == null || !Number.isFinite(v) ? '等待差分' : `${bytes(v)}/s`);
+  const formatPps = (rx, tx) => {
+    if (rx == null && tx == null) return '—';
+    const r = Number.isFinite(rx) ? Math.round(rx) : 0;
+    const t = Number.isFinite(tx) ? Math.round(tx) : 0;
+    return `↓${r} / ↑${t} pps`;
+  };
+  const formatTime = ms => (ms ? new Date(ms).toLocaleTimeString('zh-CN', { hour12: false }) : '—');
+  const formatEndpoint = (addr, port) => {
+    const host = String(addr || '').includes(':') ? `[${addr}]` : String(addr || '?');
+    return `${host}:${port ?? '?'}`;
+  };
+
+  let mode = 'ssh_stream';
+  let discoveredHosts = [];
+  let discoveredOnce = false;
+  let discoverBusy = false;
+  let pollTimer = null;
+  let pollBusy = false;
+  let generation = 0;
+  let latestSnapshot = null;
+  let isActiveView = false;
+
+  const INTERFACE_KIND_LABELS = {
+    ethernet: '物理网卡',
+    wifi: '无线网卡',
+    tunnel: '隧道接口',
+    container: '容器网桥',
+    loopback: '本机回环'
+  };
+
+  const VISIBILITY_LABELS = {
+    full_ss: 'SSH 持久流 · 网卡 + 逐连接字节/RTT',
+    connections_no_bytes: 'SSH 持久流 · 网卡 + 连接端点',
+    proc_tcp_fallback: 'SSH 持久流 · /proc/net/tcp 降级模式',
+    interface_only: 'Prometheus · 网卡与协议栈指标',
+    idle: '等待连接'
+  };
+
+  const STATUS_META = {
+    idle: { label: '未连接', tone: 'neutral' },
+    connecting: { label: '正在建立连接…', tone: 'warn' },
+    live: { label: '实时监控中', tone: 'ok' },
+    retrying: { label: '采样异常 · 重试中', tone: 'warn' },
+    error: { label: '连接异常', tone: 'danger' },
+    stopped: { label: '已停止', tone: 'neutral' }
+  };
+
+  function readPrefs() {
+    try {
+      const raw = window.localStorage?.getItem(STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function savePrefs() {
+    // 仅保存非敏感连接参数（绝不写入任何密码或密钥正文）。
+    // Persist non-sensitive target metadata only; never store secrets or key material.
+    try {
+      const payload = {
+        mode,
+        host: $('remote-host')?.value?.trim() || '',
+        port: Number($('remote-port')?.value) || 22,
+        user: $('remote-user')?.value?.trim() || '',
+        identity_file: $('remote-identity')?.value?.trim() || '',
+        jump_host: $('remote-jump')?.value?.trim() || '',
+        host_key_policy: $('remote-hostkey')?.value || 'accept_new',
+        interval_secs: Number($('remote-interval')?.value) || 2,
+        metrics_url: $('remote-metrics-url')?.value?.trim() || '',
+        prom_interval_secs: Number($('remote-prom-interval')?.value) || 2
+      };
+      window.localStorage?.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch (_) {}
+  }
+
+  function restorePrefs() {
+    const prefs = readPrefs();
+    if (prefs.mode === 'prometheus_http' || prefs.mode === 'ssh_stream') mode = prefs.mode;
+    if (prefs.host && $('remote-host')) $('remote-host').value = prefs.host;
+    if (prefs.port && $('remote-port')) $('remote-port').value = String(prefs.port);
+    if (prefs.user && $('remote-user')) $('remote-user').value = prefs.user;
+    if (prefs.identity_file && $('remote-identity')) $('remote-identity').value = prefs.identity_file;
+    if (prefs.jump_host && $('remote-jump')) $('remote-jump').value = prefs.jump_host;
+    if (prefs.host_key_policy && $('remote-hostkey')) $('remote-hostkey').value = prefs.host_key_policy;
+    if (prefs.interval_secs && $('remote-interval')) $('remote-interval').value = String(prefs.interval_secs);
+    if (prefs.metrics_url && $('remote-metrics-url')) $('remote-metrics-url').value = prefs.metrics_url;
+    if (prefs.prom_interval_secs && $('remote-prom-interval')) $('remote-prom-interval').value = String(prefs.prom_interval_secs);
+  }
+
+  // 遵循 modern-web-guidance (validate-input-after-interaction)：仅在失焦或提交后同步 aria-invalid 与错误说明。
+  // Sync aria-invalid and aria-describedby error references only after user interaction or submit.
+  const announcer = $('remote-a11y-announcer');
+  let announceTimer = null;
+  const fieldState = new WeakMap();
+
+  function linkError(input, shown) {
+    if (!input) return;
+    const errorId = input.dataset?.error;
+    if (!errorId) return;
+    const raw = input.getAttribute?.('aria-describedby') || '';
+    const ids = raw.split(/\s+/).filter(id => id && id !== errorId);
+    if (shown) ids.push(errorId);
+    if (ids.length) input.setAttribute?.('aria-describedby', ids.join(' '));
+    else input.removeAttribute?.('aria-describedby');
+  }
+
+  function validateField(input, { announce = false, force = false } = {}) {
+    if (!input) return true;
+    const st = fieldState.get(input) || { interacted: false, blurred: false };
+    if (force) {
+      st.interacted = true;
+      st.blurred = true;
+      fieldState.set(input, st);
+    }
+    const checkHost = () => {
+      const v = String(input.value || '').trim();
+      return Boolean(v) && !v.startsWith('-') && /^[A-Za-z0-9._:\-\[\]]{1,255}$/.test(v);
+    };
+    const checkPort = () => {
+      const n = Number(input.value);
+      return Number.isInteger(n) && n >= 1 && n <= 65535;
+    };
+    const checkUrl = () => {
+      const v = String(input.value || '').trim();
+      if (!/^https?:\/\/[^\s]+$/.test(v)) return false;
+      const authority = v.replace(/^https?:\/\//, '').split('/')[0] || '';
+      return Boolean(authority) && !authority.includes('@');
+    };
+
+    let valid = true;
+    if (input.id === 'remote-host') valid = mode !== 'ssh_stream' || checkHost();
+    else if (input.id === 'remote-port') valid = mode !== 'ssh_stream' || checkPort();
+    else if (input.id === 'remote-metrics-url') valid = mode !== 'prometheus_http' || checkUrl();
+
+    const shouldShow = (force || (st.interacted && st.blurred)) && !valid;
+    input.classList?.toggle?.('user-invalid-fallback', shouldShow);
+    input.classList?.toggle?.('user-valid-fallback', (st.interacted && st.blurred) && valid);
+    input.setAttribute?.('aria-invalid', shouldShow ? 'true' : 'false');
+    linkError(input, shouldShow);
+
+    const errEl = input.dataset?.error ? $(input.dataset.error) : null;
+    if (errEl) errEl.hidden = !shouldShow;
+    if (shouldShow && announce && announcer && errEl) {
+      clearTimeout(announceTimer);
+      announcer.textContent = '';
+      announceTimer = setTimeout(() => {
+        announcer.textContent = errEl.textContent || '';
+      }, 450);
+    }
+    return valid;
+  }
+
+  function bindFieldValidation(id) {
+    const el = $(id);
+    if (!el) return;
+    el.setAttribute?.('aria-invalid', 'false');
+    el.onblur = () => {
+      const st = fieldState.get(el) || { interacted: false, blurred: false };
+      st.blurred = true;
+      fieldState.set(el, st);
+      if (st.interacted) validateField(el, { announce: true });
+    };
+    el.oninput = () => {
+      const st = fieldState.get(el) || { interacted: false, blurred: false };
+      st.interacted = true;
+      fieldState.set(el, st);
+      if (st.blurred) validateField(el, { announce: false });
+    };
+  }
+
+  function setMode(next) {
+    mode = next === 'prometheus_http' ? 'prometheus_http' : 'ssh_stream';
+    $('remote-mode-ssh')?.setAttribute('aria-pressed', String(mode === 'ssh_stream'));
+    $('remote-mode-prom')?.setAttribute('aria-pressed', String(mode === 'prometheus_http'));
+    if ($('remote-ssh-fields')) $('remote-ssh-fields').hidden = mode !== 'ssh_stream';
+    if ($('remote-prom-fields')) $('remote-prom-fields').hidden = mode !== 'prometheus_http';
+    if ($('remote-mode-note')) {
+      $('remote-mode-note').textContent = mode === 'ssh_stream'
+        ? '单条 SSH 长连接只读采集 /proc/net/dev、/proc/net/snmp 与 ss -tinp，无需在服务器安装 Agent，可同时观测网卡吞吐与逐连接流量/RTT/重传；仅支持密钥 / ssh-agent（BatchMode=yes）。'
+        : '只读拉取 Prometheus node_exporter（或 Netdata Prometheus 接口）的 /metrics 端点，适合不开放 SSH 壳层或已有监控的生产节点；支持本机 SSH 隧道地址，不提供逐连接明细。';
+    }
+    if ($('remote-flows-panel')) {
+      $('remote-flows-panel').hidden = mode === 'prometheus_http' && (!latestSnapshot || latestSnapshot.flow_visibility === 'interface_only');
+    }
+    savePrefs();
+  }
+
+  function renderSshPresets(report) {
+    const select = $('remote-ssh-preset');
+    const hint = $('remote-ssh-env');
+    if (hint) {
+      if (!report) {
+        hint.textContent = '正在检查本机 OpenSSH 客户端…';
+      } else if (!report.ssh_available) {
+        hint.textContent = '未检测到系统 ssh 客户端，可先安装 Windows OpenSSH 或改用 Prometheus 模式';
+      } else if (report.hosts?.length) {
+        hint.textContent = `已从 ~/.ssh/config 发现 ${report.hosts.length} 台主机配置`;
+      } else {
+        hint.textContent = 'OpenSSH 可用 · 可直接填写服务器地址（使用本机密钥 / ssh-agent）';
+      }
+    }
+    if (!select) return;
+    select.replaceChildren();
+    const hosts = Array.isArray(report?.hosts) ? report.hosts : [];
+    discoveredHosts = hosts;
+    const placeholder = text('option', hosts.length ? `从 ~/.ssh/config 选择主机（${hosts.length}）…` : '未在 ~/.ssh/config 发现命名主机');
+    placeholder.value = '';
+    select.append(placeholder);
+    for (const h of hosts) {
+      const detail = [h.user ? `${h.user}@` : '', h.host_name || h.alias, h.port && h.port !== 22 ? `:${h.port}` : ''].join('');
+      const opt = text('option', h.host_name ? `${h.alias} · ${detail}` : h.alias);
+      opt.value = h.alias;
+      select.append(opt);
+    }
+    select.disabled = hosts.length === 0;
+  }
+
+  async function discoverSshHosts(force = false) {
+    if (!invoke) {
+      renderSshPresets(null);
+      if ($('remote-ssh-env')) $('remote-ssh-env').textContent = '服务器监控需在 Wiesler 桌面程序中运行';
+      return;
+    }
+    if (discoverBusy || (!force && discoveredOnce)) return;
+    discoverBusy = true;
+    if ($('remote-ssh-refresh')) $('remote-ssh-refresh').disabled = true;
+    try {
+      const report = await invoke('remote_discover_ssh_hosts');
+      discoveredOnce = true;
+      renderSshPresets(report);
+    } catch (error) {
+      if ($('remote-ssh-env')) $('remote-ssh-env').textContent = `读取 SSH 配置失败：${error?.message || String(error)}`;
+    } finally {
+      discoverBusy = false;
+      if ($('remote-ssh-refresh')) $('remote-ssh-refresh').disabled = false;
+    }
+  }
+
+  function applySshPreset(alias) {
+    const entry = discoveredHosts.find(h => h.alias === alias);
+    if (!entry) return;
+    // 优先使用 SSH 别名以便保留 ~/.ssh/config 中的全部高级选项。
+    // Prefer the SSH config alias so OpenSSH applies all Host directives cleanly.
+    if ($('remote-host')) $('remote-host').value = entry.alias;
+    if ($('remote-port')) $('remote-port').value = String(entry.port || 22);
+    if ($('remote-user')) $('remote-user').value = entry.user || '';
+    if ($('remote-identity')) $('remote-identity').value = entry.identity_file || '';
+    if ($('remote-jump')) $('remote-jump').value = entry.proxy_jump || '';
+    validateField($('remote-host'));
+    validateField($('remote-port'));
+    savePrefs();
+  }
+
+  function renderTrend(history) {
+    const rxPath = $('remote-trend-rx');
+    const txPath = $('remote-trend-tx');
+    const rxArea = $('remote-trend-rx-area');
+    const txArea = $('remote-trend-tx-area');
+    const scaleEl = $('remote-trend-scale');
+    if (!rxPath || !txPath) return;
+    const points = Array.isArray(history) ? history : [];
+    const max = Math.max(1, ...points.flatMap(p => [p.rx_bps || 0, p.tx_bps || 0]));
+
+    for (const [key, lineEl, areaEl] of [
+      ['rx_bps', rxPath, rxArea],
+      ['tx_bps', txPath, txArea]
+    ]) {
+      let connected = false;
+      const segments = [];
+      const d = points.map((p, i) => {
+        const val = p[key];
+        if (val == null || !Number.isFinite(val)) {
+          connected = false;
+          return '';
+        }
+        const x = (60 - points.length + i) * 800 / 59;
+        const y = 148 - (val / max) * 136;
+        if (!connected) segments.push([]);
+        segments.at(-1).push([x, y]);
+        const cmd = connected ? 'L' : 'M';
+        connected = true;
+        return `${cmd}${x.toFixed(1)},${y.toFixed(1)}`;
+      }).join(' ');
+      const area = segments
+        .filter(seg => seg.length > 1)
+        .map(seg => `M${seg[0][0].toFixed(1)},154 ` + seg.map(([x, y]) => `L${x.toFixed(1)},${y.toFixed(1)}`).join(' ') + ` L${seg.at(-1)[0].toFixed(1)},154 Z`)
+        .join(' ');
+      lineEl.setAttribute('d', d);
+      areaEl?.setAttribute('d', area);
+    }
+    if (scaleEl) {
+      scaleEl.textContent = points.some(p => p.rx_bps != null || p.tx_bps != null)
+        ? `峰值 ${bytes(max)}/s`
+        : '等待连续采样';
+    }
+  }
+
+  function renderFlowTopology(snap) {
+    const container = $('remote-flow-map');
+    const empty = $('remote-flow-map-empty');
+    if (!container) return;
+    container.replaceChildren();
+    const flows = Array.isArray(snap?.flows) ? snap.flows : [];
+    const ifaces = (Array.isArray(snap?.interfaces) ? snap.interfaces : []).filter(i => !i.is_loopback);
+
+    if (flows.length > 0) {
+      if (empty) empty.hidden = true;
+      const top = flows.slice(0, 6);
+      const height = Math.max(156, top.length * 44 + 24);
+      const width = 760;
+      container.setAttribute('viewBox', `0 0 ${width} ${height}`);
+      const maxRate = Math.max(1, ...top.map(f => (f.rx_bps || 0) + (f.tx_bps || 0)));
+
+      top.forEach((f, idx) => {
+        const y = 26 + idx * 42;
+        const site = M?.resolveSite?.(f.remote_addr);
+        const procLabel = f.process ? `${f.process}${f.pid ? ` #${f.pid}` : ''}` : `本地 :${f.local_port}`;
+        const peerLabel = site ? `${site.name} (${f.remote_addr}:${f.remote_port})` : formatEndpoint(f.remote_addr, f.remote_port);
+        const rateTotal = (f.rx_bps || 0) + (f.tx_bps || 0);
+        const strokeW = Math.min(4, 1.3 + (rateTotal / maxRate) * 2.5);
+
+        const leftBox = svg('rect', { x: 8, y: y - 15, width: 204, height: 30, rx: 6, class: 'rfm-node rfm-proc' });
+        const leftText = svg('text', { x: 18, y: y + 4, class: 'rfm-text' });
+        leftText.textContent = procLabel.length > 24 ? `${procLabel.slice(0, 22)}…` : procLabel;
+
+        const rightBox = svg('rect', { x: 472, y: y - 15, width: 280, height: 30, rx: 6, class: 'rfm-node rfm-peer' });
+        const rightText = svg('text', { x: 482, y: y + 4, class: 'rfm-text' });
+        rightText.textContent = peerLabel.length > 34 ? `${peerLabel.slice(0, 32)}…` : peerLabel;
+
+        const line = svg('path', {
+          d: `M 212 ${y} C 296 ${y}, 388 ${y}, 472 ${y}`,
+          class: `rfm-edge${rateTotal > 0 ? ' active' : ''}`,
+          'stroke-width': strokeW.toFixed(2)
+        });
+        const rateBadge = svg('text', { x: 342, y: y - 5, 'text-anchor': 'middle', class: 'rfm-rate' });
+        rateBadge.textContent = rateTotal > 0
+          ? `↓${bytes(f.rx_bps || 0)}/s  ↑${bytes(f.tx_bps || 0)}/s`
+          : (f.rtt_ms != null ? `${f.protocol} · RTT ${f.rtt_ms.toFixed(1)} ms` : `${f.protocol} · 活跃`);
+
+        container.append(line, leftBox, leftText, rightBox, rightText, rateBadge);
+      });
+      return;
+    }
+
+    if (ifaces.length > 0) {
+      if (empty) empty.hidden = true;
+      const top = ifaces.slice(0, 5);
+      const height = Math.max(132, top.length * 40 + 20);
+      const width = 760;
+      container.setAttribute('viewBox', `0 0 ${width} ${height}`);
+      const maxRate = Math.max(1, ...top.map(i => Math.max(i.rx_bps || 0, i.tx_bps || 0)));
+
+      top.forEach((iface, idx) => {
+        const y = 26 + idx * 38;
+        const label = svg('text', { x: 10, y: y + 4, class: 'rfm-text' });
+        label.textContent = `${iface.name} (${INTERFACE_KIND_LABELS[iface.kind] || iface.kind})`;
+        const rxW = Math.max(2, ((iface.rx_bps || 0) / maxRate) * 260);
+        const txW = Math.max(2, ((iface.tx_bps || 0) / maxRate) * 260);
+        const rxBar = svg('rect', { x: 200, y: y - 10, width: rxW.toFixed(1), height: 8, rx: 3, class: 'rfm-bar-rx' });
+        const txBar = svg('rect', { x: 200, y: y + 2, width: txW.toFixed(1), height: 8, rx: 3, class: 'rfm-bar-tx' });
+        const stat = svg('text', { x: 476, y: y + 4, class: 'rfm-rate' });
+        stat.textContent = `↓ ${formatRate(iface.rx_bps)} · ↑ ${formatRate(iface.tx_bps)}`;
+        container.append(label, rxBar, txBar, stat);
+      });
+      return;
+    }
+
+    if (empty) empty.hidden = false;
+  }
+
+  function renderInterfaces(interfaces) {
+    const tbody = $('remote-if-rows');
+    if (!tbody) return;
+    tbody.replaceChildren();
+    const list = Array.isArray(interfaces) ? interfaces : [];
+    if (!list.length) {
+      const tr = text('tr', '');
+      const td = text('td', '连接服务器后显示各网卡实时吞吐与丢包统计');
+      td.colSpan = 6;
+      tr.append(td);
+      tbody.append(tr);
+      return;
+    }
+    const labels = ['网卡', '下行速率', '上行速率', '包率 (pps)', '累计收发', '丢包 / 错包'];
+    for (const iface of list) {
+      const tr = text('tr', '', iface.is_loopback ? 'remote-if-loopback' : '');
+      const th = text('th', '');
+      th.scope = 'row';
+      th.append(
+        text('span', iface.name, 'dns-mono'),
+        text('span', INTERFACE_KIND_LABELS[iface.kind] || iface.kind, 'dns-sub-meta')
+      );
+      const rxCell = text('td', formatRate(iface.rx_bps), 'dns-mono rate-rx-cell');
+      const txCell = text('td', formatRate(iface.tx_bps), 'dns-mono rate-tx-cell');
+      const ppsCell = text('td', formatPps(iface.rx_pps, iface.tx_pps), 'dns-mono');
+      const totCell = text('td', `↓ ${bytes(iface.rx_bytes)} / ↑ ${bytes(iface.tx_bytes)}`, 'dns-mono');
+      const errTotal = (iface.rx_drops || 0) + (iface.tx_drops || 0) + (iface.rx_errors || 0) + (iface.tx_errors || 0);
+      const deltaNote = (iface.drop_delta || 0) + (iface.error_delta || 0) > 0
+        ? ` (+${(iface.drop_delta || 0) + (iface.error_delta || 0)})`
+        : '';
+      const dropCell = text('td', `丢 ${iface.rx_drops + iface.tx_drops} · 错 ${iface.rx_errors + iface.tx_errors}${deltaNote}`, errTotal > 0 ? 'remote-warn-text' : '');
+      [rxCell, txCell, ppsCell, totCell, dropCell].forEach((cell, idx) => {
+        cell.setAttribute('data-label', labels[idx + 1]);
+      });
+      tr.append(th, rxCell, txCell, ppsCell, totCell, dropCell);
+      tbody.append(tr);
+    }
+  }
+
+  function filteredFlows(flows) {
+    const q = ($('remote-flow-search')?.value || '').trim().toLowerCase();
+    const proto = $('remote-flow-proto')?.value || '';
+    const sortBy = $('remote-flow-sort')?.value || 'rate';
+    const list = (Array.isArray(flows) ? flows : []).filter(f => {
+      if (proto && f.protocol !== proto) return false;
+      if (!q) return true;
+      const site = M?.resolveSite?.(f.remote_addr);
+      const haystack = [
+        f.process, f.pid, f.local_addr, f.local_port, f.remote_addr, f.remote_port, f.protocol,
+        site?.name, site?.url
+      ];
+      return haystack.some(v => v != null && String(v).toLowerCase().includes(q));
+    });
+
+    list.sort((a, b) => {
+      if (sortBy === 'bytes') {
+        const tb = (b.rx_bytes || 0) + (b.tx_bytes || 0);
+        const ta = (a.rx_bytes || 0) + (a.tx_bytes || 0);
+        return tb - ta;
+      }
+      if (sortBy === 'rtt') {
+        return (b.rtt_ms ?? -1) - (a.rtt_ms ?? -1);
+      }
+      const rb = (b.rx_bps || 0) + (b.tx_bps || 0);
+      const ra = (a.rx_bps || 0) + (a.tx_bps || 0);
+      return rb - ra || ((b.rx_bytes || 0) + (b.tx_bytes || 0)) - ((a.rx_bytes || 0) + (a.tx_bytes || 0));
+    });
+    return list;
+  }
+
+  function renderFlowsTable(snap) {
+    const tbody = $('remote-flow-rows');
+    const countEl = $('remote-flow-count');
+    if (!tbody) return;
+    tbody.replaceChildren();
+    const flows = filteredFlows(snap?.flows || []);
+    if (countEl) countEl.textContent = `${flows.length} 条活跃流`;
+
+    if (!flows.length) {
+      const tr = text('tr', '');
+      const msg = !snap || snap.status === 'idle'
+        ? '开始 SSH 监控后显示远端活跃 TCP/UDP 连接及每连接实时流速'
+        : snap.flow_visibility === 'interface_only'
+          ? '当前使用 Prometheus 模式，仅采集网卡与协议栈级指标（切换 SSH 持久流可查看逐连接流量）'
+          : '暂无匹配的远端活跃连接';
+      const td = text('td', msg);
+      td.colSpan = 6;
+      tr.append(td);
+      tbody.append(tr);
+      return;
+    }
+
+    const labels = ['进程 / PID', '本地 ↔ 远端', '协议 / 状态', '实时速率', '累计流量', 'RTT / 重传'];
+    for (const f of flows.slice(0, 150)) {
+      const tr = text('tr', '', (f.retrans_delta || 0) > 0 ? 'dns-evidence' : '');
+      const th = text('th', '');
+      th.scope = 'row';
+      th.append(
+        text('span', f.process || '未提供进程名'),
+        text('span', f.pid ? `PID ${f.pid}` : `:${f.local_port}`, 'dns-sub-meta')
+      );
+      const site = M?.resolveSite?.(f.remote_addr);
+      const peerCell = text('td', '');
+      peerCell.append(
+        text('span', site ? `${site.name} · ${formatEndpoint(f.remote_addr, f.remote_port)}` : formatEndpoint(f.remote_addr, f.remote_port), 'dns-mono'),
+        text('span', `本地 ${formatEndpoint(f.local_addr, f.local_port)}`, 'dns-sub-meta')
+      );
+      const protoCell = text('td', `${f.protocol} · ${f.state}`);
+      const rateCell = text('td', '');
+      rateCell.append(
+        text('span', `↓ ${f.rx_bps == null ? '—' : bytes(f.rx_bps) + '/s'}`, 'dns-mono rate-rx-cell'),
+        text('span', `↑ ${f.tx_bps == null ? '—' : bytes(f.tx_bps) + '/s'}`, 'dns-sub-meta')
+      );
+      const totalCell = text('td', f.rx_bytes == null && f.tx_bytes == null ? '—' : `↓ ${bytes(f.rx_bytes)} / ↑ ${bytes(f.tx_bytes)}`, 'dns-mono');
+      const rttText = f.rtt_ms != null ? `${f.rtt_ms.toFixed(1)} ms` : '—';
+      const retransText = f.retrans_total != null
+        ? `重传 ${f.retrans_total}${f.retrans_delta ? ` (+${f.retrans_delta})` : ''}`
+        : '—';
+      const healthCell = text('td', '');
+      healthCell.append(
+        text('span', rttText, 'dns-mono'),
+        text('span', retransText, 'dns-sub-meta')
+      );
+
+      [peerCell, protoCell, rateCell, totalCell, healthCell].forEach((cell, idx) => {
+        cell.setAttribute('data-label', labels[idx + 1]);
+      });
+      tr.append(th, peerCell, protoCell, rateCell, totalCell, healthCell);
+      tbody.append(tr);
+    }
+  }
+
+  function renderSnapshot(snap) {
+    latestSnapshot = snap;
+    const statusKey = snap?.status || 'idle';
+    const meta = STATUS_META[statusKey] || STATUS_META.idle;
+    const pill = $('remote-status-pill');
+    if (pill) {
+      pill.textContent = snap?.hostname && statusKey === 'live' ? `实时 · ${snap.hostname}` : meta.label;
+      pill.setAttribute('data-tone', meta.tone);
+    }
+    const vis = $('remote-visibility-pill');
+    if (vis) {
+      vis.textContent = VISIBILITY_LABELS[snap?.flow_visibility || 'idle'] || snap?.flow_visibility || '等待连接';
+    }
+
+    const running = Boolean(snap?.running);
+    if ($('remote-start')) $('remote-start').disabled = running || !invoke;
+    if ($('remote-stop')) $('remote-stop').disabled = !running;
+    for (const id of ['remote-mode-ssh', 'remote-mode-prom']) {
+      if ($(id)) $(id).disabled = running;
+    }
+
+    const fb = $('remote-feedback');
+    if (fb) {
+      fb.replaceChildren();
+      if (snap?.error) fb.append(text('p', snap.error, 'remote-error-banner'));
+      else if (snap?.warning) fb.append(text('p', snap.warning, 'remote-warn-banner'));
+    }
+
+    const hasSample = Boolean(snap && snap.sample_count > 0);
+    if ($('remote-rx-rate')) $('remote-rx-rate').textContent = hasSample ? formatRate(snap.total_rx_bps) : '—';
+    if ($('remote-tx-rate')) $('remote-tx-rate').textContent = hasSample ? formatRate(snap.total_tx_bps) : '—';
+    if ($('remote-rx-total')) $('remote-rx-total').textContent = hasSample ? `非回环累计 ${bytes(snap.total_rx_bytes)}` : '等待采样';
+    if ($('remote-tx-total')) $('remote-tx-total').textContent = hasSample ? `非回环累计 ${bytes(snap.total_tx_bytes)}` : '等待采样';
+
+    const tcp = snap?.tcp_summary;
+    if ($('remote-tcp-estab')) {
+      $('remote-tcp-estab').textContent = tcp ? String(tcp.established) : '—';
+    }
+    if ($('remote-tcp-quality')) {
+      if (!tcp) {
+        $('remote-tcp-quality').textContent = '等待 TCP 协议栈统计';
+      } else {
+        const parts = [];
+        if (tcp.median_rtt_ms != null) parts.push(`中位 RTT ${tcp.median_rtt_ms.toFixed(1)} ms`);
+        if (tcp.retrans_ratio_pct != null) parts.push(`重传率 ${tcp.retrans_ratio_pct.toFixed(2)}%`);
+        else if (tcp.retrans_segs_total != null) parts.push(`累计重传 ${tcp.retrans_segs_total}`);
+        $('remote-tcp-quality').textContent = parts.join(' · ') || 'TCP 连接活跃';
+      }
+    }
+
+    if ($('remote-host-meta')) {
+      $('remote-host-meta').textContent = snap?.hostname || snap?.target_label || '尚未连接';
+    }
+    if ($('remote-sample-meta')) {
+      $('remote-sample-meta').textContent = hasSample
+        ? `${snap.kernel || 'Linux'} · 第 ${snap.sample_count} 帧 · ${formatTime(snap.observed_at_ms)}`
+        : '支持 SSH 持久流与 Prometheus';
+    }
+
+    if ($('remote-flows-panel')) {
+      $('remote-flows-panel').hidden = snap?.flow_visibility === 'interface_only';
+    }
+
+    renderTrend(snap?.history || []);
+    renderFlowTopology(snap);
+    renderInterfaces(snap?.interfaces || []);
+    renderFlowsTable(snap);
+  }
+
+  function schedulePoll(token) {
+    clearTimeout(pollTimer);
+    if (!invoke || token !== generation || !latestSnapshot?.running || document.hidden) return;
+    const delay = Math.max(500, Math.min(2000, ((latestSnapshot.interval_secs || 2) * 1000) / 2));
+    pollTimer = setTimeout(() => pollOnce(token), delay);
+  }
+
+  async function pollOnce(token) {
+    if (!invoke || token !== generation || pollBusy) return;
+    pollBusy = true;
+    try {
+      const snap = await invoke('remote_flow_snapshot');
+      if (token !== generation) return;
+      renderSnapshot(snap);
+    } catch (error) {
+      if (token === generation && $('remote-feedback')) {
+        $('remote-feedback').replaceChildren(text('p', `读取远端快照失败：${error?.message || String(error)}`, 'remote-error-banner'));
+      }
+    } finally {
+      pollBusy = false;
+      if (token === generation && latestSnapshot?.running && !document.hidden) {
+        schedulePoll(token);
+      }
+    }
+  }
+
+  function collectConfig() {
+    if (mode === 'prometheus_http') {
+      return {
+        transport: 'prometheus_http',
+        host: '',
+        port: 22,
+        user: '',
+        identity_file: '',
+        jump_host: '',
+        host_key_policy: 'accept_new',
+        metrics_url: ($('remote-metrics-url')?.value || '').trim(),
+        interval_secs: Number($('remote-prom-interval')?.value) || 2
+      };
+    }
+    return {
+      transport: 'ssh_stream',
+      host: ($('remote-host')?.value || '').trim(),
+      port: Number($('remote-port')?.value) || 22,
+      user: ($('remote-user')?.value || '').trim(),
+      identity_file: ($('remote-identity')?.value || '').trim(),
+      jump_host: ($('remote-jump')?.value || '').trim(),
+      host_key_policy: $('remote-hostkey')?.value === 'strict' ? 'strict' : 'accept_new',
+      metrics_url: '',
+      interval_secs: Number($('remote-interval')?.value) || 2
+    };
+  }
+
+  async function startMonitoring() {
+    if (!invoke) {
+      if ($('remote-feedback')) {
+        $('remote-feedback').replaceChildren(text('p', '请在 Wiesler 桌面程序中启动服务器监控', 'remote-error-banner'));
+      }
+      return;
+    }
+    const fieldsToCheck = mode === 'ssh_stream'
+      ? [$('remote-host'), $('remote-port')]
+      : [$('remote-metrics-url')];
+    let firstInvalid = null;
+    for (const el of fieldsToCheck) {
+      if (!validateField(el, { force: true }) && !firstInvalid) firstInvalid = el;
+    }
+    if (firstInvalid) {
+      firstInvalid.focus?.();
+      return;
+    }
+
+    savePrefs();
+    const token = ++generation;
+    clearTimeout(pollTimer);
+    if ($('remote-start')) $('remote-start').disabled = true;
+    try {
+      const snap = await invoke('remote_flow_start', { config: collectConfig() });
+      if (token !== generation) return;
+      renderSnapshot(snap);
+      pollTimer = setTimeout(() => pollOnce(token), 450);
+    } catch (error) {
+      if (token !== generation) return;
+      if ($('remote-start')) $('remote-start').disabled = false;
+      if ($('remote-feedback')) {
+        $('remote-feedback').replaceChildren(text('p', String(error?.message || error), 'remote-error-banner'));
+      }
+    }
+  }
+
+  async function stopMonitoring() {
+    if (!invoke) return;
+    const token = ++generation;
+    clearTimeout(pollTimer);
+    if ($('remote-stop')) $('remote-stop').disabled = true;
+    try {
+      const snap = await invoke('remote_flow_stop');
+      if (token !== generation) return;
+      renderSnapshot(snap);
+    } catch (error) {
+      if (token === generation && $('remote-feedback')) {
+        $('remote-feedback').replaceChildren(text('p', `停止失败：${error?.message || String(error)}`, 'remote-error-banner'));
+      }
+    }
+  }
+
+  function init() {
+    if (!$('server-view')) return;
+    restorePrefs();
+    setMode(mode);
+    bindFieldValidation('remote-host');
+    bindFieldValidation('remote-port');
+    bindFieldValidation('remote-metrics-url');
+
+    if ($('remote-mode-ssh')) $('remote-mode-ssh').onclick = () => setMode('ssh_stream');
+    if ($('remote-mode-prom')) $('remote-mode-prom').onclick = () => setMode('prometheus_http');
+    if ($('remote-ssh-refresh')) $('remote-ssh-refresh').onclick = () => discoverSshHosts(true);
+    if ($('remote-ssh-preset')) {
+      $('remote-ssh-preset').onchange = () => {
+        if ($('remote-ssh-preset').value) applySshPreset($('remote-ssh-preset').value);
+      };
+    }
+    if ($('remote-form')) {
+      $('remote-form').onsubmit = e => {
+        e.preventDefault();
+        return startMonitoring();
+      };
+    }
+    if ($('remote-stop')) $('remote-stop').onclick = stopMonitoring;
+    if ($('remote-flow-search')) $('remote-flow-search').oninput = () => renderFlowsTable(latestSnapshot);
+    if ($('remote-flow-proto')) $('remote-flow-proto').onchange = () => renderFlowsTable(latestSnapshot);
+    if ($('remote-flow-sort')) $('remote-flow-sort').onchange = () => renderFlowsTable(latestSnapshot);
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        clearTimeout(pollTimer);
+      } else if (latestSnapshot?.running) {
+        pollOnce(generation);
+      }
+    });
+
+    renderSnapshot({
+      running: false,
+      status: 'idle',
+      transport: null,
+      target_label: '',
+      flow_visibility: 'idle',
+      hostname: null,
+      kernel: null,
+      observed_at_ms: null,
+      sample_count: 0,
+      interval_secs: 2,
+      total_rx_bps: null,
+      total_tx_bps: null,
+      total_rx_bytes: 0,
+      total_tx_bytes: 0,
+      interfaces: [],
+      flows: [],
+      tcp_summary: null,
+      history: [],
+      warning: null,
+      error: null
+    });
+  }
+
+  function onViewActivated() {
+    isActiveView = true;
+    discoverSshHosts(false);
+    if (latestSnapshot?.running) pollOnce(generation);
+  }
+
+  init();
+
+  window.RemoteFlowUI = {
+    onViewActivated,
+    discoverSshHosts,
+    startMonitoring,
+    stopMonitoring,
+    setMode,
+    getSnapshot: () => latestSnapshot,
+    isActive: () => isActiveView
+  };
+})();

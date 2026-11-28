@@ -544,19 +544,21 @@
   function selectView(next) {
     if(view!==next)$('workspace-content').scrollTop=0;
     view=next;
-    for(const name of ['home','graph','monitor','diagnostics','privacy','settings']){
+    for(const name of ['home','graph','monitor','server','diagnostics','privacy','settings']){
       $(`view-${name}`)?.classList.toggle('active',name===view);
       $(`view-${name}`)?.setAttribute('aria-pressed',String(name===view));
     }
     if($('home-view'))$('home-view').hidden=view!=='home';
+    if($('server-view'))$('server-view').hidden=view!=='server';
     $('privacy-view').hidden=view!=='privacy';$('graph-view').hidden=view!=='graph';$('monitor-view').hidden=view!=='monitor';$('diagnostics').hidden=view!=='diagnostics';$('settings').hidden=view!=='settings';
     renderStatus();
     if(view==='home')renderHome();
     if(view==='graph')render();
+    if(view==='server')window.RemoteFlowUI?.onViewActivated?.();
     if(view==='diagnostics')window.MonitorTools.discoverDatabases?.();
     if(view==='privacy'&&dnsCapture)pollDns();
   }
-  for(const name of ['home','graph','monitor','diagnostics','privacy','settings'])if($(`view-${name}`))$(`view-${name}`).onclick=()=>selectView(name);
+  for(const name of ['home','graph','monitor','server','diagnostics','privacy','settings'])if($(`view-${name}`))$(`view-${name}`).onclick=()=>selectView(name);
   if($('home-check-btn'))$('home-check-btn').onclick=runHomeQualityCheck;
   if($('home-monitor-toggle'))$('home-monitor-toggle').onclick=()=>{
     const loss=window.MonitorTools?.getLossStats?.();
