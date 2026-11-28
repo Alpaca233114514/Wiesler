@@ -635,7 +635,9 @@ test('home dashboard runs progressive quality check, updates power profiles, and
   assert.equal(calls.filter(c=>c==='ping').length,3);
   assert.ok(Number(ui.get('home-score').textContent)>=90);
   assert.match(ui.get('home-grade').textContent,/S/);
-  assert.equal(ui.get('home-dimensions').children.length,4);
+  assert.equal(ui.get('home-dimensions').children.length,5);
+  assert.equal(ui.get('home-weighted-breakdown').children.length,5);
+  assert.match(ui.get('home-weighted-formula').textContent,/归一化加权/);
   assert.equal(ui.get('home-scenarios').children.length,4);
   const css=fs.readFileSync('desktop/ui/studio.css','utf8');
   assert.match(css,/\.home-dim-cell\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);[^}]*justify-content:\s*stretch;/s);

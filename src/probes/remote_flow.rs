@@ -113,12 +113,15 @@ pub struct RemoteFlowEntry {
     pub id: String,
     pub protocol: String,
     pub state: String,
+    pub role: String,
     pub local_addr: String,
     pub local_port: u16,
     pub remote_addr: String,
     pub remote_port: u16,
     pub process: Option<String>,
     pub pid: Option<u32>,
+    pub recv_q: u64,
+    pub send_q: u64,
     pub rx_bytes: Option<u64>,
     pub tx_bytes: Option<u64>,
     pub rx_bps: Option<f64>,
@@ -127,6 +130,42 @@ pub struct RemoteFlowEntry {
     pub retrans_total: Option<u64>,
     pub retrans_delta: Option<u64>,
     pub cwnd: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RelaySegmentQuality {
+    pub active_flows: usize,
+    pub rx_bps: Option<f64>,
+    pub tx_bps: Option<f64>,
+    pub median_rtt_ms: Option<f64>,
+    pub p90_rtt_ms: Option<f64>,
+    pub rtt_jitter_ms: Option<f64>,
+    pub retrans_delta: u64,
+    pub send_q_bytes: u64,
+    pub recv_q_bytes: u64,
+    pub score: Option<u32>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RemoteRelayQuality {
+    pub score: Option<u32>,
+    pub grade: String,
+    pub tone: String,
+    pub bottleneck: String,
+    pub headline: String,
+    pub detail: String,
+    pub suggestion: String,
+    pub inbound: RelaySegmentQuality,
+    pub outbound: RelaySegmentQuality,
+    pub ssh_rtt_ms: Option<f64>,
+    pub frame_jitter_ms: Option<f64>,
+    pub relay_symmetry_ratio: Option<f64>,
+    pub nic_drop_delta: u64,
+    pub nic_error_delta: u64,
+    pub tcp_retrans_ratio_pct: Option<f64>,
+    pub stack_score: Option<u32>,
+    pub transport_score: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -166,6 +205,7 @@ pub struct RemoteFlowSnapshot {
     pub interfaces: Vec<RemoteInterfaceStat>,
     pub flows: Vec<RemoteFlowEntry>,
     pub tcp_summary: Option<RemoteTcpSummary>,
+    pub relay_quality: Option<RemoteRelayQuality>,
     pub history: Vec<RemoteRatePoint>,
     pub warning: Option<String>,
     pub error: Option<String>,
@@ -194,6 +234,8 @@ pub struct RawFlowCounter {
     pub remote_port: u16,
     pub process: Option<String>,
     pub pid: Option<u32>,
+    pub recv_q: u64,
+    pub send_q: u64,
     pub rx_bytes: Option<u64>,
     pub tx_bytes: Option<u64>,
     pub rtt_ms: Option<f64>,
@@ -785,13 +827,26 @@ pub fn parse_ss_output(text: &str, protocol: &str) -> Vec<RawFlowCounter> {
         }
         // `ss -tinp state established` 输出列为: Recv-Q Send-Q Local Peer [users:...]
         // 若带 State 列则为: ESTAB Recv-Q Send-Q Local Peer [users:...]
-        let (state, local_idx, peer_idx) = if tokens[0].chars().all(|c| c.is_ascii_digit()) {
-            ("ESTAB".to_string(), 2usize, 3usize)
-        } else if tokens.len() >= 5 && tokens[1].chars().all(|c| c.is_ascii_digit()) {
-            (tokens[0].to_string(), 3usize, 4usize)
-        } else {
-            continue;
-        };
+        let (state, recv_q, send_q, local_idx, peer_idx) =
+            if tokens[0].chars().all(|c| c.is_ascii_digit()) {
+                (
+                    "ESTAB".to_string(),
+                    tokens[0].parse::<u64>().unwrap_or(0),
+                    tokens[1].parse::<u64>().unwrap_or(0),
+                    2usize,
+                    3usize,
+                )
+            } else if tokens.len() >= 5 && tokens[1].chars().all(|c| c.is_ascii_digit()) {
+                (
+                    tokens[0].to_string(),
+                    tokens[1].parse::<u64>().unwrap_or(0),
+                    tokens[2].parse::<u64>().unwrap_or(0),
+                    3usize,
+                    4usize,
+                )
+            } else {
+                continue;
+            };
         if tokens.len() <= peer_idx {
             continue;
         }
@@ -811,6 +866,8 @@ pub fn parse_ss_output(text: &str, protocol: &str) -> Vec<RawFlowCounter> {
             remote_port,
             process,
             pid,
+            recv_q,
+            send_q,
             rx_bytes: None,
             tx_bytes: None,
             rtt_ms: None,
@@ -898,6 +955,8 @@ pub fn parse_proc_net_tcp(text: &str, is_v6: bool) -> Vec<RawFlowCounter> {
             remote_port,
             process: None,
             pid: None,
+            recv_q: 0,
+            send_q: 0,
             rx_bytes: None,
             tx_bytes: None,
             rtt_ms: None,
@@ -1212,17 +1271,164 @@ fn flow_identity(flow: &RawFlowCounter) -> String {
 
 type FlowPrevCounters = (Option<u64>, Option<u64>, Option<u64>);
 
+fn classify_flow_role(
+    protocol: &str,
+    local_port: u16,
+    remote_port: u16,
+    ssh_port: u16,
+) -> &'static str {
+    if protocol == "TCP" && (local_port == ssh_port || local_port == 22) {
+        return "ssh_control";
+    }
+    // Linux 默认临时端口起始于 32768；服务端监听低端口且远端为高位临时端口即视为入站转发流。
+    // Treat listening service ports (< 32768 and lower than peer port) as inbound relay flows.
+    if protocol == "TCP" && local_port < 32768 && local_port < remote_port {
+        return "inbound";
+    }
+    "outbound"
+}
+
+fn percentile_sorted(sorted: &[f64], pct: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let idx = ((sorted.len() - 1) as f64 * pct).round() as usize;
+    sorted.get(idx.min(sorted.len() - 1)).copied()
+}
+
+fn rolling_jitter_ms(series: &VecDeque<f64>) -> Option<f64> {
+    if series.len() < 2 {
+        return None;
+    }
+    let mut diff_sum = 0.0;
+    for i in 1..series.len() {
+        diff_sum += (series[i] - series[i - 1]).abs();
+    }
+    Some(diff_sum / (series.len() - 1) as f64)
+}
+
+fn score_inbound_segment(
+    median_rtt: Option<f64>,
+    jitter_ms: Option<f64>,
+    retrans_delta: u64,
+    send_q_bytes: u64,
+) -> Option<u32> {
+    let rtt = median_rtt?;
+    // 针对跨境中转入站段校准：160–320ms 跨境属常见物理延迟，避免误判为 0 分断链，仍严惩抖动、重传与队列积压。
+    // Cross-border-aware curve: realistic 160–320ms RTT stays moderate while jitter, retrans, and Send-Q are penalized.
+    let rtt_base = if rtt <= 60.0 {
+        98.0
+    } else if rtt <= 160.0 {
+        98.0 - (rtt - 60.0) * 0.14
+    } else if rtt <= 320.0 {
+        84.0 - (rtt - 160.0) * 0.12
+    } else if rtt <= 500.0 {
+        64.8 - (rtt - 320.0) * 0.18
+    } else {
+        (32.4 - (rtt - 500.0) * 0.06).max(8.0)
+    };
+    let jitter_pen = match jitter_ms {
+        Some(j) if j > 30.0 => (11.0 + (j - 30.0) * 0.35).min(25.0),
+        Some(j) if j > 8.0 => (j - 8.0) * 0.5,
+        _ => 0.0,
+    };
+    let retrans_pen = (retrans_delta as f64 * 3.0).min(24.0);
+    let queue_pen = if send_q_bytes >= 262_144 {
+        22.0
+    } else if send_q_bytes >= 65_536 {
+        12.0
+    } else if send_q_bytes >= 16_384 {
+        5.0
+    } else {
+        0.0
+    };
+    Some(
+        (rtt_base - jitter_pen - retrans_pen - queue_pen)
+            .clamp(0.0, 100.0)
+            .round() as u32,
+    )
+}
+
+fn score_outbound_segment(
+    median_rtt: Option<f64>,
+    jitter_ms: Option<f64>,
+    retrans_delta: u64,
+    send_q_bytes: u64,
+) -> Option<u32> {
+    let rtt = median_rtt?;
+    let rtt_base = if rtt <= 25.0 {
+        99.0
+    } else if rtt <= 80.0 {
+        99.0 - (rtt - 25.0) * 0.22
+    } else if rtt <= 200.0 {
+        86.9 - (rtt - 80.0) * 0.28
+    } else {
+        (53.3 - (rtt - 200.0) * 0.15).max(10.0)
+    };
+    let jitter_pen = match jitter_ms {
+        Some(j) if j > 25.0 => (10.0 + (j - 25.0) * 0.4).min(25.0),
+        Some(j) if j > 6.0 => (j - 6.0) * 0.52,
+        _ => 0.0,
+    };
+    let retrans_pen = (retrans_delta as f64 * 3.5).min(26.0);
+    let queue_pen = if send_q_bytes >= 262_144 {
+        22.0
+    } else if send_q_bytes >= 65_536 {
+        12.0
+    } else if send_q_bytes >= 16_384 {
+        5.0
+    } else {
+        0.0
+    };
+    Some(
+        (rtt_base - jitter_pen - retrans_pen - queue_pen)
+            .clamp(0.0, 100.0)
+            .round() as u32,
+    )
+}
+
+fn segment_status_label(score: Option<u32>, active_flows: usize) -> String {
+    if active_flows == 0 {
+        return "无活跃流".into();
+    }
+    match score {
+        None => "等待采样".into(),
+        Some(s) if s >= 85 => "通畅".into(),
+        Some(s) if s >= 70 => "平稳".into(),
+        Some(s) if s >= 55 => "轻度拥塞".into(),
+        Some(_) => "拥塞/波动".into(),
+    }
+}
+
+fn relay_grade(score: u32) -> (&'static str, &'static str) {
+    if score >= 90 {
+        ("S", "ok")
+    } else if score >= 75 {
+        ("A", "ok")
+    } else if score >= 55 {
+        ("B", "warn")
+    } else if score >= 35 {
+        ("C", "warn")
+    } else {
+        ("D", "danger")
+    }
+}
+
 #[derive(Debug)]
 pub struct RemoteFlowEngine {
     running: bool,
     status: String,
     transport: Option<RemoteTransport>,
     target_label: String,
+    ssh_port: u16,
     interval_secs: u64,
     prev_clock_ms: Option<u64>,
     prev_interfaces: HashMap<String, RawInterfaceCounter>,
     prev_flows: HashMap<String, FlowPrevCounters>,
     prev_snmp: Option<RawTcpSnmp>,
+    inbound_rtt_window: VecDeque<f64>,
+    outbound_rtt_window: VecDeque<f64>,
+    frame_dt_error_window: VecDeque<f64>,
     history: VecDeque<RemoteRatePoint>,
     latest: Option<RemoteFlowSnapshot>,
     sample_count: u64,
@@ -1242,11 +1448,15 @@ impl RemoteFlowEngine {
             status: "idle".to_string(),
             transport: None,
             target_label: String::new(),
+            ssh_port: default_ssh_port(),
             interval_secs: default_interval_secs(),
             prev_clock_ms: None,
             prev_interfaces: HashMap::new(),
             prev_flows: HashMap::new(),
             prev_snmp: None,
+            inbound_rtt_window: VecDeque::new(),
+            outbound_rtt_window: VecDeque::new(),
+            frame_dt_error_window: VecDeque::new(),
             history: VecDeque::new(),
             latest: None,
             sample_count: 0,
@@ -1258,6 +1468,7 @@ impl RemoteFlowEngine {
         self.running = true;
         self.status = "connecting".to_string();
         self.transport = Some(config.transport.clone());
+        self.ssh_port = config.port;
         self.target_label = match config.transport {
             RemoteTransport::SshStream => {
                 if config.user.is_empty() {
@@ -1273,6 +1484,9 @@ impl RemoteFlowEngine {
         self.prev_interfaces.clear();
         self.prev_flows.clear();
         self.prev_snmp = None;
+        self.inbound_rtt_window.clear();
+        self.outbound_rtt_window.clear();
+        self.frame_dt_error_window.clear();
         self.history.clear();
         self.latest = None;
         self.sample_count = 0;
@@ -1415,17 +1629,26 @@ impl RemoteFlowEngine {
             if let Some(rtt) = raw.rtt_ms {
                 rtts.push(rtt);
             }
+            let role = classify_flow_role(
+                &raw.protocol,
+                raw.local_port,
+                raw.remote_port,
+                self.ssh_port,
+            );
             next_flow_map.insert(id.clone(), (raw.rx_bytes, raw.tx_bytes, raw.retrans_total));
             flows.push(RemoteFlowEntry {
                 id,
                 protocol: raw.protocol,
                 state: raw.state,
+                role: role.to_string(),
                 local_addr: raw.local_addr,
                 local_port: raw.local_port,
                 remote_addr: raw.remote_addr,
                 remote_port: raw.remote_port,
                 process: raw.process,
                 pid: raw.pid,
+                recv_q: raw.recv_q,
+                send_q: raw.send_q,
                 rx_bytes: raw.rx_bytes,
                 tx_bytes: raw.tx_bytes,
                 rx_bps,
@@ -1436,6 +1659,148 @@ impl RemoteFlowEngine {
                 cwnd: raw.cwnd,
             });
         }
+
+        // 在截断前基于全量活跃连接计算入站/出站转发分段质量，确保归因不丢尾流。
+        // Compute inbound/outbound relay quality before truncating flows for UI display.
+        if let Some(dt) = dt_secs {
+            let expected_ms = self.interval_secs as f64 * 1000.0;
+            let dt_err = (dt * 1000.0 - expected_ms).abs();
+            self.frame_dt_error_window.push_back(dt_err);
+            while self.frame_dt_error_window.len() > 20 {
+                self.frame_dt_error_window.pop_front();
+            }
+        }
+        let frame_jitter_ms = if self.frame_dt_error_window.is_empty() {
+            None
+        } else {
+            Some(
+                self.frame_dt_error_window.iter().sum::<f64>()
+                    / self.frame_dt_error_window.len() as f64,
+            )
+        };
+
+        let mut in_rtts = Vec::new();
+        let mut out_rtts = Vec::new();
+        let mut ssh_rtts = Vec::new();
+        let (mut in_cnt, mut out_cnt) = (0usize, 0usize);
+        let (mut in_rx, mut in_tx, mut out_rx, mut out_tx) =
+            (None::<f64>, None::<f64>, None::<f64>, None::<f64>);
+        let (mut in_retrans, mut out_retrans) = (0u64, 0u64);
+        let (mut in_sq, mut in_rq, mut out_sq, mut out_rq) = (0u64, 0u64, 0u64, 0u64);
+
+        for f in &flows {
+            match f.role.as_str() {
+                "inbound" => {
+                    in_cnt += 1;
+                    if let Some(r) = f.rtt_ms {
+                        in_rtts.push(r);
+                    }
+                    if let Some(v) = f.rx_bps {
+                        in_rx = Some(in_rx.unwrap_or(0.0) + v);
+                    }
+                    if let Some(v) = f.tx_bps {
+                        in_tx = Some(in_tx.unwrap_or(0.0) + v);
+                    }
+                    in_retrans = in_retrans.saturating_add(f.retrans_delta.unwrap_or(0));
+                    in_sq = in_sq.saturating_add(f.send_q);
+                    in_rq = in_rq.saturating_add(f.recv_q);
+                }
+                "outbound" => {
+                    out_cnt += 1;
+                    if let Some(r) = f.rtt_ms {
+                        out_rtts.push(r);
+                    }
+                    if let Some(v) = f.rx_bps {
+                        out_rx = Some(out_rx.unwrap_or(0.0) + v);
+                    }
+                    if let Some(v) = f.tx_bps {
+                        out_tx = Some(out_tx.unwrap_or(0.0) + v);
+                    }
+                    out_retrans = out_retrans.saturating_add(f.retrans_delta.unwrap_or(0));
+                    out_sq = out_sq.saturating_add(f.send_q);
+                    out_rq = out_rq.saturating_add(f.recv_q);
+                }
+                "ssh_control" => {
+                    if let Some(r) = f.rtt_ms {
+                        ssh_rtts.push(r);
+                    }
+                }
+                _ => {}
+            }
+        }
+        in_rtts.sort_by(f64::total_cmp);
+        out_rtts.sort_by(f64::total_cmp);
+        ssh_rtts.sort_by(f64::total_cmp);
+
+        let in_med = percentile_sorted(&in_rtts, 0.5);
+        let in_p90 = percentile_sorted(&in_rtts, 0.9);
+        let out_med = percentile_sorted(&out_rtts, 0.5);
+        let out_p90 = percentile_sorted(&out_rtts, 0.9);
+        let ssh_rtt_ms = percentile_sorted(&ssh_rtts, 0.5);
+
+        if let Some(m) = in_med {
+            self.inbound_rtt_window.push_back(m);
+            while self.inbound_rtt_window.len() > 20 {
+                self.inbound_rtt_window.pop_front();
+            }
+        }
+        if let Some(m) = out_med {
+            self.outbound_rtt_window.push_back(m);
+            while self.outbound_rtt_window.len() > 20 {
+                self.outbound_rtt_window.pop_front();
+            }
+        }
+        let in_jitter = rolling_jitter_ms(&self.inbound_rtt_window);
+        let out_jitter = rolling_jitter_ms(&self.outbound_rtt_window);
+
+        let in_score = score_inbound_segment(in_med, in_jitter, in_retrans, in_sq);
+        let out_score = score_outbound_segment(out_med, out_jitter, out_retrans, out_sq);
+
+        let inbound_seg = RelaySegmentQuality {
+            active_flows: in_cnt,
+            rx_bps: in_rx,
+            tx_bps: in_tx,
+            median_rtt_ms: in_med,
+            p90_rtt_ms: in_p90,
+            rtt_jitter_ms: in_jitter,
+            retrans_delta: in_retrans,
+            send_q_bytes: in_sq,
+            recv_q_bytes: in_rq,
+            score: in_score,
+            status: segment_status_label(in_score, in_cnt),
+        };
+        let outbound_seg = RelaySegmentQuality {
+            active_flows: out_cnt,
+            rx_bps: out_rx,
+            tx_bps: out_tx,
+            median_rtt_ms: out_med,
+            p90_rtt_ms: out_p90,
+            rtt_jitter_ms: out_jitter,
+            retrans_delta: out_retrans,
+            send_q_bytes: out_sq,
+            recv_q_bytes: out_rq,
+            score: out_score,
+            status: segment_status_label(out_score, out_cnt),
+        };
+
+        let nic_drop_delta: u64 = interfaces
+            .iter()
+            .filter(|i| !i.is_loopback)
+            .map(|i| i.drop_delta)
+            .sum();
+        let nic_error_delta: u64 = interfaces
+            .iter()
+            .filter(|i| !i.is_loopback)
+            .map(|i| i.error_delta)
+            .sum();
+
+        let in_total_rate = in_rx.unwrap_or(0.0) + in_tx.unwrap_or(0.0);
+        let out_total_rate = out_rx.unwrap_or(0.0) + out_tx.unwrap_or(0.0);
+        let relay_symmetry_ratio = if in_total_rate >= 256.0 && out_total_rate >= 256.0 {
+            Some(out_total_rate / in_total_rate)
+        } else {
+            None
+        };
 
         flows.sort_by(|a, b| {
             let rate_b = b.rx_bps.unwrap_or(0.0) + b.tx_bps.unwrap_or(0.0);
@@ -1503,6 +1868,203 @@ impl RemoteFlowEngine {
             median_rtt_ms,
         });
 
+        let stack_score = if dt_secs.is_some() || retrans_ratio_pct.is_some() {
+            let mut s = 98.0;
+            if let Some(r) = retrans_ratio_pct {
+                if r > 5.0 {
+                    s -= (33.0 + (r - 5.0) * 4.5).min(55.0);
+                } else if r > 2.0 {
+                    s -= 9.0 + (r - 2.0) * 8.0;
+                } else if r > 0.5 {
+                    s -= (r - 0.5) * 6.0;
+                }
+            }
+            s -= (nic_drop_delta as f64 * 6.0).min(35.0);
+            s -= (nic_error_delta as f64 * 10.0).min(40.0);
+            Some(s.clamp(0.0, 100.0).round() as u32)
+        } else {
+            None
+        };
+
+        let transport_score = if matches!(self.transport, Some(RemoteTransport::SshStream))
+            && (ssh_rtt_ms.is_some() || frame_jitter_ms.is_some())
+        {
+            let mut s = 96.0;
+            if let Some(j) = frame_jitter_ms {
+                if j > 500.0 {
+                    s -= (15.2 + (j - 500.0) * 0.02).min(35.0);
+                } else if j > 120.0 {
+                    s -= (j - 120.0) * 0.04;
+                }
+            }
+            if let Some(rtt) = ssh_rtt_ms
+                && rtt > 350.0
+            {
+                s -= ((rtt - 350.0) * 0.08).min(25.0);
+            }
+            Some(s.clamp(0.0, 100.0).round() as u32)
+        } else {
+            None
+        };
+
+        let mut weighted_parts: Vec<(f64, f64)> = Vec::new();
+        if let Some(s) = in_score {
+            weighted_parts.push((s as f64, 0.35));
+        }
+        if let Some(s) = out_score {
+            weighted_parts.push((s as f64, 0.30));
+        }
+        if let Some(s) = stack_score {
+            weighted_parts.push((s as f64, 0.20));
+        }
+        if let Some(s) = transport_score {
+            weighted_parts.push((s as f64, 0.15));
+        }
+
+        let relay_score = if weighted_parts.is_empty() {
+            None
+        } else {
+            let wsum: f64 = weighted_parts.iter().map(|(_, w)| *w).sum();
+            let mut val: f64 = weighted_parts.iter().map(|(s, w)| s * w).sum::<f64>() / wsum;
+            if nic_drop_delta >= 10 || nic_error_delta >= 5 {
+                val = val.min(52.0);
+            }
+            if retrans_ratio_pct.is_some_and(|r| r >= 5.0) {
+                val = val.min(58.0);
+            }
+            Some(val.clamp(1.0, 100.0).round() as u32)
+        };
+
+        let (grade_str, tone_str) = relay_score.map(relay_grade).unwrap_or(("—", "neutral"));
+
+        let (bottleneck, headline, detail, suggestion) = if sample.flow_visibility
+            == "interface_only"
+        {
+            if nic_drop_delta > 0 || nic_error_delta > 0 {
+                (
+                    "SERVER_NIC_DROPS",
+                    "服务器网卡出现新增丢包或错包".to_string(),
+                    format!("本采样周期网卡新增丢包 {nic_drop_delta}、错包 {nic_error_delta}。"),
+                    "检查服务器带宽限额、ENA 限速或宿主机拥塞。".to_string(),
+                )
+            } else if retrans_ratio_pct.is_some_and(|r| r >= 3.0) {
+                (
+                    "TCP_RETRANS_ELEVATED",
+                    format!(
+                        "服务器 TCP 重传率偏高（{:.2}%）",
+                        retrans_ratio_pct.unwrap_or(0.0)
+                    ),
+                    "Prometheus 模式可观测到协议栈重传上升，但无法拆分入站与出站连接。".to_string(),
+                    "切换至 SSH 持久流模式可进一步定位是跨境入站还是服务器出站拥塞。".to_string(),
+                )
+            } else {
+                (
+                    "INTERFACE_ONLY",
+                    "网卡与协议栈指标平稳".to_string(),
+                    "当前为 Prometheus 接口级采样，未见新增丢包或异常重传。".to_string(),
+                    "如需按入站/出站转发段精细归因，请使用 SSH 持久流模式。".to_string(),
+                )
+            }
+        } else if nic_drop_delta >= 5 || nic_error_delta >= 3 {
+            (
+                "SERVER_NIC_DROPS",
+                "服务器网卡发生丢包/错包".to_string(),
+                format!("非回环网卡本轮新增丢包 {nic_drop_delta}、错包 {nic_error_delta}。"),
+                "检查实例网络突发积分、MTU 与驱动队列状态。".to_string(),
+            )
+        } else if out_score.is_some_and(|s| s < 55) {
+            (
+                "SERVER_EGRESS_DEGRADED",
+                "服务器出站转发段拥塞或高延迟".to_string(),
+                format!(
+                    "出站中位 RTT {:.1}ms，重传增量 {}，Send-Q {}B。",
+                    out_med.unwrap_or(0.0),
+                    out_retrans,
+                    out_sq
+                ),
+                "问题位于服务器访问目标站的出站链路，建议检查服务器 DNS、路由或上游机房连通性。"
+                    .to_string(),
+            )
+        } else if in_score.is_some_and(|s| s < 65) && out_score.is_none_or(|s| s >= 75) {
+            (
+                "CLIENT_TO_SERVER_CONGESTION",
+                "客户端→服务器入站转发段拥塞，服务器出站正常".to_string(),
+                format!(
+                    "入站中位 RTT {:.1}ms（重传 +{}，Send-Q {}B），而服务器出站中位 RTT 仅 {:.1}ms。",
+                    in_med.unwrap_or(0.0),
+                    in_retrans,
+                    in_sq,
+                    out_med.unwrap_or(0.0)
+                ),
+                "瓶颈位于本地运营商到服务器的跨境回程/去程，服务器自身出网健康，可优先尝试切换中转线路或避开高峰时段。".to_string(),
+            )
+        } else if retrans_ratio_pct.is_some_and(|r| r >= 3.0) {
+            (
+                "TCP_RETRANS_ELEVATED",
+                format!(
+                    "服务器 TCP 瞬时重传率偏高（{:.2}%）",
+                    retrans_ratio_pct.unwrap_or(0.0)
+                ),
+                format!(
+                    "入站中位 RTT {}、出站中位 RTT {}。",
+                    in_med
+                        .map(|v| format!("{v:.1}ms"))
+                        .unwrap_or_else(|| "—".into()),
+                    out_med
+                        .map(|v| format!("{v:.1}ms"))
+                        .unwrap_or_else(|| "—".into())
+                ),
+                "持续观察重传集中在入站还是出站段，结合本地 ICMP 判断是否为跨境波动。".to_string(),
+            )
+        } else if relay_score.is_none() {
+            (
+                "WAITING",
+                "等待连续帧完成分段差分".to_string(),
+                "已收到基线快照，下一帧将输出转发质量分与瓶颈归因。".to_string(),
+                "保持采集 2–4 秒即可看到完整分段评分。".to_string(),
+            )
+        } else {
+            (
+                "HEALTHY",
+                "SSH 转发链路各段平稳".to_string(),
+                format!(
+                    "入站 {}（{} 条）· 出站 {}（{} 条）· TCP 重传 {}。",
+                    in_med
+                        .map(|v| format!("{v:.1}ms"))
+                        .unwrap_or_else(|| "—".into()),
+                    in_cnt,
+                    out_med
+                        .map(|v| format!("{v:.1}ms"))
+                        .unwrap_or_else(|| "—".into()),
+                    out_cnt,
+                    retrans_ratio_pct
+                        .map(|v| format!("{v:.2}%"))
+                        .unwrap_or_else(|| "等待差分".into())
+                ),
+                "当前服务器入出站转发与协议栈无明显瓶颈，可结合首页总网络分持续跟踪。".to_string(),
+            )
+        };
+
+        let relay_quality = Some(RemoteRelayQuality {
+            score: relay_score,
+            grade: grade_str.to_string(),
+            tone: tone_str.to_string(),
+            bottleneck: bottleneck.to_string(),
+            headline,
+            detail,
+            suggestion,
+            inbound: inbound_seg,
+            outbound: outbound_seg,
+            ssh_rtt_ms,
+            frame_jitter_ms,
+            relay_symmetry_ratio,
+            nic_drop_delta,
+            nic_error_delta,
+            tcp_retrans_ratio_pct: retrans_ratio_pct,
+            stack_score,
+            transport_score,
+        });
+
         self.prev_clock_ms = Some(clock_ms);
         self.prev_interfaces = next_if_map;
         self.prev_flows = next_flow_map;
@@ -1538,6 +2100,7 @@ impl RemoteFlowEngine {
             interfaces,
             flows,
             tcp_summary,
+            relay_quality,
             history: self.history.iter().cloned().collect(),
             warning: sample.warning,
             error: None,
@@ -1571,6 +2134,7 @@ impl RemoteFlowEngine {
                 interfaces: Vec::new(),
                 flows: Vec::new(),
                 tcp_summary: None,
+                relay_quality: None,
                 history: self.history.iter().cloned().collect(),
                 warning: None,
                 error: self.error.clone(),
@@ -2042,6 +2606,8 @@ Recv-Q Send-Q Local Address:Port Peer Address:Port Process
                 remote_port: 50000,
                 process: Some("nginx".into()),
                 pid: Some(100),
+                recv_q: 0,
+                send_q: 0,
                 rx_bytes: Some(flow_rx),
                 tx_bytes: Some(flow_tx),
                 rtt_ms: Some(18.0),
@@ -2124,6 +2690,131 @@ node_netstat_Tcp_RetransSegs 25
     }
 
     #[test]
+    fn relay_quality_separates_inbound_congestion_from_fast_server_egress() {
+        let mut engine = RemoteFlowEngine::new();
+        let cfg = RemoteFlowConfig {
+            transport: RemoteTransport::SshStream,
+            host: "relay-syd".into(),
+            port: 22,
+            user: "admin".into(),
+            identity_file: String::new(),
+            jump_host: String::new(),
+            host_key_alias: String::new(),
+            host_key_policy: HostKeyPolicy::Strict,
+            metrics_url: String::new(),
+            interval_secs: 2,
+        };
+        engine.begin_session(&cfg);
+
+        let build = |mono_ms: u64,
+                     in_rx: u64,
+                     in_tx: u64,
+                     in_rtt: f64,
+                     in_ret: u64,
+                     in_sq: u64,
+                     out_rx: u64,
+                     out_tx: u64,
+                     out_rtt: f64,
+                     nic_drops: u64| RawRemoteSample {
+            observed_at_ms: mono_ms,
+            monotonic_ms: Some(mono_ms),
+            hostname: Some("relay-syd".into()),
+            kernel: Some("Linux 6.12".into()),
+            flow_visibility: "full_ss".into(),
+            interfaces: vec![RawInterfaceCounter {
+                name: "ens5".into(),
+                rx_bytes: in_rx + out_rx,
+                rx_packets: 500,
+                rx_errors: 0,
+                rx_drops: nic_drops,
+                tx_bytes: in_tx + out_tx,
+                tx_packets: 500,
+                tx_errors: 0,
+                tx_drops: 0,
+            }],
+            flows: vec![
+                RawFlowCounter {
+                    protocol: "TCP".into(),
+                    state: "ESTAB".into(),
+                    local_addr: "172.26.0.5".into(),
+                    local_port: 443,
+                    remote_addr: "198.51.100.10".into(),
+                    remote_port: 41000,
+                    process: None,
+                    pid: None,
+                    recv_q: 0,
+                    send_q: in_sq,
+                    rx_bytes: Some(in_rx),
+                    tx_bytes: Some(in_tx),
+                    rtt_ms: Some(in_rtt),
+                    retrans_total: Some(in_ret),
+                    cwnd: Some(10),
+                },
+                RawFlowCounter {
+                    protocol: "TCP".into(),
+                    state: "ESTAB".into(),
+                    local_addr: "172.26.0.5".into(),
+                    local_port: 48120,
+                    remote_addr: "203.0.113.20".into(),
+                    remote_port: 443,
+                    process: None,
+                    pid: None,
+                    recv_q: 0,
+                    send_q: 0,
+                    rx_bytes: Some(out_rx),
+                    tx_bytes: Some(out_tx),
+                    rtt_ms: Some(out_rtt),
+                    retrans_total: Some(0),
+                    cwnd: Some(18),
+                },
+                RawFlowCounter {
+                    protocol: "TCP".into(),
+                    state: "ESTAB".into(),
+                    local_addr: "172.26.0.5".into(),
+                    local_port: 22,
+                    remote_addr: "198.51.100.10".into(),
+                    remote_port: 51000,
+                    process: Some("sshd".into()),
+                    pid: Some(12),
+                    recv_q: 0,
+                    send_q: 0,
+                    rx_bytes: Some(1000),
+                    tx_bytes: Some(2000),
+                    rtt_ms: Some(280.0),
+                    retrans_total: Some(0),
+                    cwnd: Some(10),
+                },
+            ],
+            tcp_snmp: RawTcpSnmp {
+                curr_estab: Some(3),
+                in_segs: Some(2000),
+                out_segs: Some(2000 + mono_ms / 10),
+                retrans_segs: Some(10 + in_ret),
+                in_errs: Some(0),
+            },
+            warning: None,
+        };
+
+        let _ = engine.ingest(build(10_000, 1000, 1000, 310.0, 2, 0, 1000, 1000, 1.5, 0));
+        let congested = engine.ingest(build(
+            12_000, 5000, 5000, 380.0, 8, 80_000, 5000, 5000, 1.8, 0,
+        ));
+        let rq = congested.relay_quality.as_ref().unwrap();
+        assert_eq!(rq.bottleneck, "CLIENT_TO_SERVER_CONGESTION");
+        assert!(rq.inbound.score.unwrap() < 60);
+        assert!(rq.outbound.score.unwrap() >= 90);
+        assert!(
+            rq.relay_symmetry_ratio
+                .is_some_and(|r| (r - 1.0).abs() < 0.05)
+        );
+
+        let dropped = engine.ingest(build(14_000, 9000, 9000, 200.0, 8, 0, 9000, 9000, 1.8, 12));
+        let rq_drop = dropped.relay_quality.as_ref().unwrap();
+        assert_eq!(rq_drop.bottleneck, "SERVER_NIC_DROPS");
+        assert!(rq_drop.score.unwrap() <= 52);
+    }
+
+    #[test]
     #[ignore = "requires live SSH target via WIESLER_LIVE_SSH_* env vars"]
     fn live_ssh_stream_acceptance() {
         let host = std::env::var("WIESLER_LIVE_SSH_HOST").expect("WIESLER_LIVE_SSH_HOST");
@@ -2174,6 +2865,30 @@ node_netstat_Tcp_RetransSegs 25
             snap.flows.len(),
             snap.warning
         );
+        if let Some(rq) = snap.relay_quality.as_ref() {
+            println!(
+                "RELAY_QUALITY score={:?} grade={} bottleneck={} headline={} in_score={:?}(med={:?},p90={:?},j={:?},cnt={},sq={}) out_score={:?}(med={:?},p90={:?},cnt={}) stack={:?} trans={:?}(ssh_rtt={:?},fj={:?},sym={:?})",
+                rq.score,
+                rq.grade,
+                rq.bottleneck,
+                rq.headline,
+                rq.inbound.score,
+                rq.inbound.median_rtt_ms,
+                rq.inbound.p90_rtt_ms,
+                rq.inbound.rtt_jitter_ms,
+                rq.inbound.active_flows,
+                rq.inbound.send_q_bytes,
+                rq.outbound.score,
+                rq.outbound.median_rtt_ms,
+                rq.outbound.p90_rtt_ms,
+                rq.outbound.active_flows,
+                rq.stack_score,
+                rq.transport_score,
+                rq.ssh_rtt_ms,
+                rq.frame_jitter_ms,
+                rq.relay_symmetry_ratio
+            );
+        }
         for iface in &snap.interfaces {
             println!(
                 "IF name={} kind={} rx_bps={:.1} tx_bps={:.1} rx_pps={:.1} tx_pps={:.1} rx_bytes={} tx_bytes={} drops={} errs={} drop_d={}",

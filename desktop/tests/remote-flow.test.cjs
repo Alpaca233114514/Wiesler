@@ -210,6 +210,25 @@ test('SSH monitoring renders rates, topology, interfaces, flow filters, and clea
       { id: 'UDP:10.0.0.5:51820:198.51.100.9:51820', protocol: 'UDP', state: 'ESTAB', local_addr: '10.0.0.5', local_port: 51820, remote_addr: '198.51.100.9', remote_port: 51820, process: 'wireguard', pid: 9, rx_bytes: null, tx_bytes: null, rx_bps: null, tx_bps: null, rtt_ms: null, retrans_total: null, retrans_delta: null, cwnd: null }
     ],
     tcp_summary: { established: 12, retrans_segs_total: 5, out_segs_total: 1000, in_segs_total: 900, in_errs_total: 0, retrans_ratio_pct: 0.25, median_rtt_ms: 14.2 },
+    relay_quality: {
+      score: 79,
+      grade: 'A',
+      tone: 'ok',
+      bottleneck: 'HEALTHY',
+      headline: 'SSH 转发链路各段平稳',
+      detail: '入站 280.0ms（1 条）· 出站 1.8ms（1 条）',
+      suggestion: '保持当前线路',
+      inbound: { active_flows: 1, rx_bps: 150000, tx_bps: 50000, median_rtt_ms: 280.0, p90_rtt_ms: 295.0, rtt_jitter_ms: 4.2, retrans_delta: 0, send_q_bytes: 0, recv_q_bytes: 0, score: 69, status: '轻度拥塞' },
+      outbound: { active_flows: 1, rx_bps: 50000, tx_bps: 150000, median_rtt_ms: 1.8, p90_rtt_ms: 2.1, rtt_jitter_ms: 0.3, retrans_delta: 0, send_q_bytes: 0, recv_q_bytes: 0, score: 99, status: '通畅' },
+      ssh_rtt_ms: 285.0,
+      frame_jitter_ms: 18.0,
+      relay_symmetry_ratio: 1.0,
+      nic_drop_delta: 0,
+      nic_error_delta: 0,
+      tcp_retrans_ratio_pct: 0.25,
+      stack_score: 98,
+      transport_score: 96
+    },
     history: [
       { observed_at_ms: 1700000000000, rx_bps: null, tx_bps: null },
       { observed_at_ms: 1700000002000, rx_bps: 204800, tx_bps: 102400 }
@@ -228,6 +247,8 @@ test('SSH monitoring renders rates, topology, interfaces, flow filters, and clea
     throw new Error(`unexpected ${cmd}`);
   });
 
+  let changeEvents = 0;
+  ui.window.RemoteFlowUI.onChange(() => { changeEvents++; });
   ui.get('remote-host').value = 'prod-hk';
   ui.get('remote-user').value = 'ops';
   await ui.get('remote-form').onsubmit({ preventDefault() {} });
@@ -237,6 +258,11 @@ test('SSH monitoring renders rates, topology, interfaces, flow filters, and clea
 
   await ui.runTimers();
   assert.equal(calls[1].cmd, 'remote_flow_snapshot');
+  assert.ok(changeEvents >= 2);
+  assert.equal(ui.get('remote-relay-score-pill').textContent, '79 分 · A');
+  assert.equal(ui.get('remote-seg-in-score').textContent, '69');
+  assert.equal(ui.get('remote-seg-out-score').textContent, '99');
+  assert.match(ui.get('remote-seg-trans-detail').textContent, /1\.00×/);
   assert.equal(ui.get('remote-status-pill').textContent, '实时 · prod-hk-01');
   assert.equal(ui.get('remote-rx-rate').textContent, '200.0 KB/s');
   assert.equal(ui.get('remote-tx-rate').textContent, '100.0 KB/s');

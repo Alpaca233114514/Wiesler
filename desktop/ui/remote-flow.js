@@ -45,6 +45,12 @@
   let generation = 0;
   let latestSnapshot = null;
   let isActiveView = false;
+  const changeListeners = new Set();
+  function notifyChange() {
+    for (const fn of changeListeners) {
+      try { fn(latestSnapshot); } catch (_) {}
+    }
+  }
 
   const INTERFACE_KIND_LABELS = {
     ethernet: '物理网卡',
@@ -531,6 +537,98 @@
     }
   }
 
+  const scoreTone = score => (score == null ? 'neutral' : score >= 80 ? 'ok' : score >= 55 ? 'warn' : 'danger');
+  const formatMs = v => (v == null || !Number.isFinite(v) ? '—' : (v < 10 ? `${v.toFixed(1)} ms` : `${Math.round(v)} ms`));
+
+  const BOTTLENECK_LABELS = {
+    HEALTHY: '转发平稳',
+    CLIENT_TO_SERVER_CONGESTION: '入站跨境段拥塞',
+    SERVER_EGRESS_DEGRADED: '服务器出站段异常',
+    SERVER_NIC_DROPS: '服务器网卡丢包',
+    TCP_RETRANS_ELEVATED: 'TCP 重传偏高',
+    INTERFACE_ONLY: '仅接口指标',
+    WAITING: '等待差分'
+  };
+
+  function renderRelayQuality(snap) {
+    const rq = snap?.relay_quality || null;
+    const pill = $('remote-relay-score-pill');
+    const bneck = $('remote-relay-bottleneck');
+    if (pill) {
+      pill.textContent = rq?.score != null ? `${rq.score} 分 · ${rq.grade}` : '—';
+      pill.setAttribute('data-tone', rq?.tone || 'neutral');
+    }
+    if (bneck) {
+      bneck.textContent = rq ? (BOTTLENECK_LABELS[rq.bottleneck] || rq.bottleneck) : '等待采样';
+    }
+
+    const renderSeg = (prefix, seg, emptyHint) => {
+      const card = $(`remote-seg-${prefix}-card`);
+      const scoreEl = $(`remote-seg-${prefix}-score`);
+      const metricEl = $(`remote-seg-${prefix}-metric`);
+      const detailEl = $(`remote-seg-${prefix}-detail`);
+      if (card) card.setAttribute('data-tone', scoreTone(seg?.score ?? null));
+      if (scoreEl) scoreEl.textContent = seg?.score != null ? String(seg.score) : '—';
+      if (!seg || !seg.active_flows) {
+        if (metricEl) metricEl.textContent = emptyHint;
+        if (detailEl) detailEl.textContent = seg ? seg.status : '等待采样';
+        return;
+      }
+      if (metricEl) {
+        metricEl.textContent = `中位 ${formatMs(seg.median_rtt_ms)} · P90 ${formatMs(seg.p90_rtt_ms)}`;
+      }
+      if (detailEl) {
+        const parts = [`${seg.active_flows} 条流`];
+        if (seg.rtt_jitter_ms != null) parts.push(`抖动 ${seg.rtt_jitter_ms.toFixed(1)}ms`);
+        parts.push(`重传 +${seg.retrans_delta || 0}`);
+        if (seg.send_q_bytes > 0) parts.push(`Send-Q ${bytes(seg.send_q_bytes)}`);
+        if (seg.rx_bps != null || seg.tx_bps != null) {
+          parts.push(`↓${bytes(seg.rx_bps || 0)}/s ↑${bytes(seg.tx_bps || 0)}/s`);
+        }
+        detailEl.textContent = parts.join(' · ');
+      }
+    };
+
+    renderSeg('in', rq?.inbound, '暂无入站转发流');
+    renderSeg('out', rq?.outbound, '暂无出站转发流');
+
+    const stackCard = $('remote-seg-stack-card');
+    if (stackCard) stackCard.setAttribute('data-tone', scoreTone(rq?.stack_score ?? null));
+    if ($('remote-seg-stack-score')) $('remote-seg-stack-score').textContent = rq?.stack_score != null ? String(rq.stack_score) : '—';
+    if ($('remote-seg-stack-metric')) {
+      $('remote-seg-stack-metric').textContent = rq?.tcp_retrans_ratio_pct != null
+        ? `TCP 重传 ${rq.tcp_retrans_ratio_pct.toFixed(2)}%`
+        : (rq ? '等待协议栈差分' : '等待差分');
+    }
+    if ($('remote-seg-stack-detail')) {
+      $('remote-seg-stack-detail').textContent = rq
+        ? `非回环网卡新增丢包 ${rq.nic_drop_delta} · 新增错包 ${rq.nic_error_delta}`
+        : '统计瞬时 TCP 重传率与非回环网卡丢包/错包增量';
+    }
+
+    const transCard = $('remote-seg-trans-card');
+    if (transCard) transCard.setAttribute('data-tone', scoreTone(rq?.transport_score ?? null));
+    if ($('remote-seg-trans-score')) $('remote-seg-trans-score').textContent = rq?.transport_score != null ? String(rq.transport_score) : '—';
+    if ($('remote-seg-trans-metric')) {
+      $('remote-seg-trans-metric').textContent = rq
+        ? `SSH RTT ${formatMs(rq.ssh_rtt_ms)} · 帧抖动 ${formatMs(rq.frame_jitter_ms)}`
+        : '等待通道样本';
+    }
+    if ($('remote-seg-trans-detail')) {
+      $('remote-seg-trans-detail').textContent = rq?.relay_symmetry_ratio != null
+        ? `出/入站转发速率比 ${rq.relay_symmetry_ratio.toFixed(2)}×（≈1.0× 表示镜像对称转发）`
+        : '统计 SSH 控制面 RTT、帧间隔抖动及出/入站速率比';
+    }
+
+    if ($('remote-relay-headline')) $('remote-relay-headline').textContent = rq?.headline || '等待远端连续帧采样';
+    if ($('remote-relay-detail')) {
+      $('remote-relay-detail').textContent = rq?.detail || '开始 SSH 持久流监控后，自动分离入站跨境段与服务器出站段，定位真实转发瓶颈并同步计入首页总网络分。';
+    }
+    if ($('remote-relay-suggestion')) {
+      $('remote-relay-suggestion').textContent = rq?.suggestion ? `建议：${rq.suggestion}` : '';
+    }
+  }
+
   function renderSnapshot(snap) {
     latestSnapshot = snap;
     const statusKey = snap?.status || 'idle';
@@ -594,10 +692,12 @@
       $('remote-flows-panel').hidden = snap?.flow_visibility === 'interface_only';
     }
 
+    renderRelayQuality(snap);
     renderTrend(snap?.history || []);
     renderFlowTopology(snap);
     renderInterfaces(snap?.interfaces || []);
     renderFlowsTable(snap);
+    notifyChange();
   }
 
   function schedulePoll(token) {
@@ -781,6 +881,7 @@
     startMonitoring,
     stopMonitoring,
     setMode,
+    onChange: fn => { if (typeof fn === 'function') changeListeners.add(fn); },
     getSnapshot: () => latestSnapshot,
     isActive: () => isActiveView
   };

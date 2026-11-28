@@ -158,6 +158,22 @@
           <div id="home-dimensions" class="home-dim-grid"></div>
         </section>
 
+        <section class="panel home-flat-panel" aria-labelledby="home-weighted-title">
+          <div class="home-section-head">
+            <h3 id="home-weighted-title">总网络分加权构成与瓶颈分析</h3>
+            <span id="home-weighted-formula" class="panel-sub">等待维度采样</span>
+          </div>
+          <div id="home-weighted-breakdown" class="home-weight-list"></div>
+          <div id="home-path-attribution" class="home-path-box" data-scope="balanced">
+            <div class="home-path-head">
+              <span class="state-pill">端到端归因</span>
+              <strong id="home-path-title">等待综合采样</strong>
+            </div>
+            <p id="home-path-detail" class="home-path-detail">开启本地体检或接入服务器 SSH 流后，将按实测维度归一化计算每项权重贡献与扣分影响。</p>
+            <p id="home-path-suggestion" class="home-path-suggestion"></p>
+          </div>
+        </section>
+
         <section class="panel home-flat-panel" aria-labelledby="home-trend-title">
           <div class="home-section-head">
             <h3 id="home-trend-title">评分与延迟趋势</h3>
@@ -576,6 +592,61 @@
             <span id="remote-sample-meta" class="metric-foot">支持 SSH 持久流与 Prometheus</span>
           </article>
         </div>
+
+        <section class="panel home-flat-panel remote-relay-panel" aria-labelledby="remote-relay-title">
+          <div class="home-section-head">
+            <div>
+              <h3 id="remote-relay-title">SSH 转发网络质量监测与分段分析</h3>
+              <span class="panel-sub">区分客户端→服务器入站段、服务器→目标出站段、协议栈与 SSH 传输面</span>
+            </div>
+            <div class="remote-head-actions">
+              <span id="remote-relay-bottleneck" class="meta-pill">等待采样</span>
+              <span id="remote-relay-score-pill" class="state-pill" data-tone="neutral">—</span>
+            </div>
+          </div>
+          <div class="remote-relay-grid">
+            <div class="remote-seg-cell" id="remote-seg-in-card" data-tone="neutral">
+              <div class="home-dim-head">
+                <span class="home-dim-label">入站转发段（客户端→服务器）</span>
+                <strong id="remote-seg-in-score" class="home-dim-score">—</strong>
+              </div>
+              <div id="remote-seg-in-metric" class="home-dim-metric">等待入站连接</div>
+              <div id="remote-seg-in-detail" class="home-dim-detail">统计入站监听端口 RTT、抖动、重传与 Send-Q</div>
+            </div>
+            <div class="remote-seg-cell" id="remote-seg-out-card" data-tone="neutral">
+              <div class="home-dim-head">
+                <span class="home-dim-label">出站转发段（服务器→目标站）</span>
+                <strong id="remote-seg-out-score" class="home-dim-score">—</strong>
+              </div>
+              <div id="remote-seg-out-metric" class="home-dim-metric">等待出站连接</div>
+              <div id="remote-seg-out-detail" class="home-dim-detail">统计服务器出网中位/P90 RTT、重传与队列</div>
+            </div>
+            <div class="remote-seg-cell" id="remote-seg-stack-card" data-tone="neutral">
+              <div class="home-dim-head">
+                <span class="home-dim-label">网卡与 TCP 协议栈</span>
+                <strong id="remote-seg-stack-score" class="home-dim-score">—</strong>
+              </div>
+              <div id="remote-seg-stack-metric" class="home-dim-metric">等待差分</div>
+              <div id="remote-seg-stack-detail" class="home-dim-detail">统计瞬时 TCP 重传率与非回环网卡丢包/错包增量</div>
+            </div>
+            <div class="remote-seg-cell" id="remote-seg-trans-card" data-tone="neutral">
+              <div class="home-dim-head">
+                <span class="home-dim-label">SSH 通道与转发对称性</span>
+                <strong id="remote-seg-trans-score" class="home-dim-score">—</strong>
+              </div>
+              <div id="remote-seg-trans-metric" class="home-dim-metric">等待通道样本</div>
+              <div id="remote-seg-trans-detail" class="home-dim-detail">统计 SSH 控制面 RTT、帧间隔抖动及出/入站速率比</div>
+            </div>
+          </div>
+          <div id="remote-relay-diag" class="home-path-box" data-scope="idle">
+            <div class="home-path-head">
+              <span class="state-pill">转发归因</span>
+              <strong id="remote-relay-headline">等待远端连续帧采样</strong>
+            </div>
+            <p id="remote-relay-detail" class="home-path-detail">开始 SSH 持久流监控后，自动分离入站跨境段与服务器出站段，定位真实转发瓶颈并同步计入首页总网络分。</p>
+            <p id="remote-relay-suggestion" class="home-path-suggestion"></p>
+          </div>
+        </section>
 
         <section class="panel">
           <div class="panel-head">
