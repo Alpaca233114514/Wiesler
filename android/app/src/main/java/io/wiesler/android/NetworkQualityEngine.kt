@@ -27,6 +27,14 @@ enum class ScenarioStatus(val label: String) {
     UNKNOWN("待测")
 }
 
+enum class NetworkTransition {
+    NONE,
+    DISCONNECTED,
+    CONNECTED,
+    SWITCHED,
+    VALIDATED_RECOVERED
+}
+
 data class SystemLinkSnapshot(
     val connected: Boolean = false,
     val transportLabel: String = "读取中",
@@ -43,8 +51,27 @@ data class SystemLinkSnapshot(
     val mtu: Int? = null,
     val privateDnsActive: Boolean = false,
     val privateDnsServer: String? = null,
-    val dnsServers: List<String> = emptyList()
-)
+    val dnsServers: List<String> = emptyList(),
+    val networkHandle: Long? = null,
+    val localAddresses: List<String> = emptyList()
+) {
+    /**
+     * 构造忽略信号/带宽抖动的网络环境指纹，用于精准识别 Wi-Fi 接入、切换与断网事件。
+     * Build a volatility-free environment key (excluding RSSI/bandwidth jitter) for switch detection.
+     */
+    fun environmentKey(): String {
+        if (!connected) return "offline"
+        val transport = when {
+            isWifi -> "wifi"
+            isCellular -> "cellular"
+            isEthernet -> "ethernet"
+            else -> "other"
+        }
+        val ips = localAddresses.filter { it.isNotBlank() }.distinct().sorted().joinToString(",")
+        val dns = dnsServers.filter { it.isNotBlank() }.distinct().sorted().joinToString(",")
+        return "$transport|vpn=$isVpn|h=${networkHandle ?: -1L}|if=${interfaceName.orEmpty()}|ip=$ips|pdns=$privateDnsActive:${privateDnsServer.orEmpty()}|dns=$dns"
+    }
+}
 
 data class HttpsProbeSnapshot(
     val observedAtMs: Long? = null,
@@ -128,6 +155,19 @@ data class NetworkQualitySnapshot(
  * with dynamic weight normalization across measured dimensions and hard bottleneck caps.
  */
 object NetworkQualityEngine {
+
+    fun classifyTransition(
+        previous: SystemLinkSnapshot?,
+        current: SystemLinkSnapshot
+    ): NetworkTransition {
+        if (previous == null) return NetworkTransition.NONE
+        if (previous.connected && !current.connected) return NetworkTransition.DISCONNECTED
+        if (!previous.connected && current.connected) return NetworkTransition.CONNECTED
+        if (!previous.connected && !current.connected) return NetworkTransition.NONE
+        if (previous.environmentKey() != current.environmentKey()) return NetworkTransition.SWITCHED
+        if (!previous.validated && current.validated) return NetworkTransition.VALIDATED_RECOVERED
+        return NetworkTransition.NONE
+    }
 
     fun computeJitterMs(pings: List<TimedPingEvidence>): Double? {
         val rtts = pings

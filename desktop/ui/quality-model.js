@@ -184,8 +184,9 @@
       };
     }
 
-    if (rf?.wifi?.available) {
-      const w = rf.wifi;
+    const wifi = rf?.wifi?.available ? rf.wifi : (link.wifi?.available ? link.wifi : null);
+    if (wifi) {
+      const w = wifi;
       const rssi = Number.isFinite(w.rssi_dbm) && w.rssi_dbm >= -120 && w.rssi_dbm <= -20 ? w.rssi_dbm : null;
       let score = rssi != null
         ? scoreWifiRssi(rssi)
@@ -204,25 +205,29 @@
       const metric = [rssi != null ? `${rssi} dBm` : (w.signal_percent != null ? `${w.signal_percent}%` : null), bw ? `↓${bw}` : null]
         .filter(Boolean)
         .join(' · ') || 'Wi-Fi';
+      const vpnSuffix = link.isVpn ? ' · VPN' : '';
       return {
         ...meta,
         score: finalScore,
         available: true,
         statusText: w.bottleneck ? 'Wi-Fi 瓶颈' : (rssi != null ? wifiRssiGradeLabel(rssi) : validatedNote),
         primaryMetric: metric,
-        detail: `${w.ssid || 'Wi-Fi'}${w.channel ? ` · CH${w.channel}` : ''} · ${validatedNote}`
+        detail: `${w.ssid || 'Wi-Fi'}${w.channel ? ` · CH${w.channel}` : ''}${vpnSuffix} · ${validatedNote}`
       };
     }
 
     const baseScore = link.validated === false ? 40 : (link.validated === true ? 90 : 80);
     const label = link.transportLabel || '有线 / 系统网络';
+    const bw = formatMbps(link.linkSpeedMbps);
+    const primaryMetric = bw ? `${label} · ↓${bw}` : label;
+    const detailPrefix = link.interfaceName ? `${link.interfaceName}${link.isVpn ? ' · VPN' : ''}` : null;
     return {
       ...meta,
       score: baseScore,
       available: true,
       statusText: validatedNote,
-      primaryMetric: label,
-      detail: '开启射频监测可采集 Wi-Fi RSSI / ADB 双卡信号'
+      primaryMetric,
+      detail: detailPrefix ? `${detailPrefix} · ${validatedNote}` : '开启射频监测可采集 Wi-Fi RSSI / ADB 双卡信号'
     };
   }
 
@@ -468,7 +473,7 @@
     else if (loss < 2.5 && rtt < 120) game = ['usable', '中度延迟'];
     else game = ['degraded', '延迟或丢包偏高'];
 
-    const rxMbps = input.rfReport?.wifi?.rx_mbps ?? null;
+    const rxMbps = input.rfReport?.wifi?.rx_mbps ?? link.wifi?.rx_mbps ?? link.linkSpeedMbps ?? null;
     let stream;
     if (failedValidation) stream = ['degraded', '联网校验未通过'];
     else if ((loss || 0) >= 8 || overall < 50) stream = ['degraded', '易缓冲'];
@@ -520,7 +525,8 @@
     if (Number.isFinite(input.lossPercent)) summaryParts.push(`丢包 ${input.lossPercent.toFixed(1)}%`);
     if (jitterMs != null) summaryParts.push(`抖动 ${jitterMs.toFixed(1)}ms`);
     if (input.httpsProbe?.ok && Number.isFinite(input.httpsProbe.latency_ms)) summaryParts.push(`204 ${Math.round(input.httpsProbe.latency_ms)}ms`);
-    if (input.rfReport?.wifi?.available && Number.isFinite(input.rfReport.wifi.rssi_dbm)) summaryParts.push(`Wi-Fi ${input.rfReport.wifi.rssi_dbm}dBm`);
+    const activeWifi = input.rfReport?.wifi?.available ? input.rfReport.wifi : (link.wifi?.available ? link.wifi : null);
+    if (activeWifi && Number.isFinite(activeWifi.rssi_dbm)) summaryParts.push(`Wi-Fi ${activeWifi.rssi_dbm}dBm`);
     const summary = summaryParts.join(' · ') || `已测 ${measuredCount}/${totalApplicable} 维 · 点击一键体检补齐延迟与连通性`;
 
     const weakest = dimensions

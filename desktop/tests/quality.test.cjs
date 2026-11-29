@@ -119,3 +119,32 @@ test('jitter, proxy dimension, performance profiles, and sliding history buffer 
   assert.equal(Q.resolvePerformanceMode('high').activeTickMs, 500);
   assert.equal(Q.resolvePerformanceMode('unknown').code, 'balanced');
 });
+
+test('system network wifi snapshot scores access dimension without manual RF monitoring', () => {
+  const result = Q.evaluate({
+    nowMs: 6000,
+    link: {
+      connected: true,
+      validated: true,
+      transportLabel: 'Wi-Fi',
+      isWifi: true,
+      isVpn: true,
+      wifi: {
+        available: true,
+        ssid: 'Office-5G',
+        rssi_dbm: -56,
+        signal_percent: 88,
+        channel: 36,
+        rx_mbps: 866,
+        bottleneck: false
+      }
+    }
+  });
+  const access = result.dimensions.find(d => d.id === 'access_signal');
+  assert.equal(access.available, true);
+  assert.ok(access.score >= 90);
+  assert.match(access.primaryMetric, /-56 dBm/);
+  assert.match(access.detail, /Office-5G/);
+  assert.match(access.detail, /VPN/);
+  assert.match(result.summary, /Wi-Fi -56dBm/);
+});

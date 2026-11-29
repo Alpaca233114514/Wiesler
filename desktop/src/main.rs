@@ -2,6 +2,7 @@
 mod commands;
 mod discovery;
 mod dns_capture;
+mod network;
 mod packet_loss;
 mod rf;
 use std::{fs::OpenOptions, io::Write, path::PathBuf};
@@ -87,10 +88,12 @@ fn main() {
     log("starting desktop");
     let result = tauri::Builder::default()
         .manage(dns_capture::State::default())
+        .manage(network::State::default())
         .manage(rf::State::default())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 use tauri::Manager;
+                window.state::<network::State>().stop();
                 let state = window.state::<dns_capture::State>();
                 if let Ok(mut capture) = state.0.lock() {
                     if let Some(capture) = capture.as_mut() {
@@ -102,6 +105,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::snapshot,
             commands::system_snapshot,
+            network::system_network,
             commands::egress_address,
             commands::inspect_dns,
             commands::probe_https_204,
@@ -155,6 +159,10 @@ fn main() {
                 log(&format!("WebView2 window creation FAILED: {error:?}"));
                 error
             })?;
+            {
+                use tauri::Manager;
+                network::start_watcher(app.handle().clone(), app.state::<network::State>().inner());
+            }
             log("main window created");
             Ok(())
         })
