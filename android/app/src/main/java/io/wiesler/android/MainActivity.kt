@@ -357,23 +357,42 @@ class MainActivity : ComponentActivity() {
 
     private fun buildActions(): WieslerActions = WieslerActions(
         onSelectTab = { tab ->
-            uiState = uiState.copy(activeTab = tab)
-            if (tab == WieslerTab.HOME) {
-                qualityDirty = true
-                refreshSystemProbes(force = false)
-                if (!hasAutoCheckedQuality) {
-                    hasAutoCheckedQuality = true
-                    runQualityCheck()
+            if (tab != uiState.activeTab) {
+                // 切页仅轻量记录 tab 索引，避免每次切页全量 JSON 编码历史曲线并阻塞切换动画首帧。
+                // Persist only the tab index and commit derived tab state in one shot so switching stays jank-free.
+                getPreferences(0).edit().putInt("ui_tab", tab.index).apply()
+                handler.removeCallbacks(publishRunnable)
+                publishPending = false
+                publishUiStateNow(targetTab = tab, allowMainThreadProbe = false)
+                if (tab == WieslerTab.HOME) {
+                    refreshSystemProbesAsync()
+                    if (!hasAutoCheckedQuality) {
+                        hasAutoCheckedQuality = true
+                        runQualityCheck()
+                    }
+                }
+                if (tab == WieslerTab.MONITOR && uiState.appUsage.isEmpty() && !usageBusy) {
+                    if (cachedUsageAllowed) {
+                        loadUsage()
+                    } else if (!worker.isShutdown) {
+                        worker.execute {
+                            val allowed = usageAllowed()
+                            handler.post {
+                                if (isDestroyed) return@post
+                                cachedUsageAllowed = allowed
+                                if (allowed && uiState.activeTab == WieslerTab.MONITOR && uiState.appUsage.isEmpty()) {
+                                    loadUsage()
+                                }
+                            }
+                        }
+                    }
+                }
+                if (tab == WieslerTab.PRIVACY) refreshSystemProbesAsync()
+                if (foreground) {
+                    handler.removeCallbacks(tick)
+                    handler.postDelayed(tick, 180L)
                 }
             }
-            if (tab == WieslerTab.MONITOR && usageAllowed() && uiState.appUsage.isEmpty()) loadUsage()
-            if (tab == WieslerTab.PRIVACY) refreshSystemNetwork()
-            if (foreground) {
-                handler.removeCallbacks(tick)
-                handler.post(tick)
-            }
-            persistState()
-            publishUiState(immediate = true)
         },
         onRunQualityCheck = { runQualityCheck() },
         onToggleQualityMonitor = { enabled -> toggleQualityContinuousMonitor(enabled) },
@@ -451,8 +470,10 @@ class MainActivity : ComponentActivity() {
         },
         onJumpOverseasConnections = {
             studio.sourceFilter = StudioSourceFilter.OVERSEAS
-            uiState = uiState.copy(activeTab = WieslerTab.GRAPH)
-            publishUiState()
+            getPreferences(0).edit().putInt("ui_tab", WieslerTab.GRAPH.index).apply()
+            handler.removeCallbacks(publishRunnable)
+            publishPending = false
+            publishUiStateNow(targetTab = WieslerTab.GRAPH, allowMainThreadProbe = false)
         },
         onStartLoss = { target ->
             lossTarget = target
@@ -1705,9 +1726,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun publishUiStateNow() {
-        refreshSystemProbes(force = false)
-        val tab = uiState.activeTab
+    private fun publishUiStateNow(
+        targetTab: WieslerTab = uiState.activeTab,
+        allowMainThreadProbe: Boolean = true
+    ) {
+        if (allowMainThreadProbe) {
+            refreshSystemProbes(force = false)
+        }
+        val tab = targetTab
         val currentFrame = studio.current
         // 仅在隐私页按需重新分析连接，避免非隐私页重复扫描。
         // Recompute privacy analysis lazily when viewing the Privacy tab or when frame/policy changes.
@@ -1804,6 +1830,7 @@ class MainActivity : ComponentActivity() {
             uiState.qualitySnapshot
         }
         uiState = uiState.copy(
+            activeTab = tab,
             preferences = uiPrefs,
             systemLink = cachedSystemLink,
             lastDnsInspection = lastDnsInspection,
