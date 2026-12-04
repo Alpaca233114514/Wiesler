@@ -97,10 +97,10 @@ fn main() {
                 use tauri::Manager;
                 window.state::<network::State>().stop();
                 let state = window.state::<dns_capture::State>();
-                if let Ok(mut capture) = state.0.lock() {
-                    if let Some(capture) = capture.as_mut() {
-                        capture.stop();
-                    }
+                if let Ok(mut capture) = state.0.lock()
+                    && let Some(capture) = capture.as_mut()
+                {
+                    capture.stop();
                 }
                 let remote = window.state::<remote_flow::State>();
                 if let Ok(mut manager) = remote.0.lock() {

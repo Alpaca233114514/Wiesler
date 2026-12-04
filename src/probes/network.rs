@@ -272,15 +272,12 @@ pub fn summarize_adapters(
     } else {
         None
     };
-    let link_speed_mbps = effective_wifi
-        .as_ref()
-        .and_then(|w| w.rx_mbps)
-        .or_else(|| {
-            primary
-                .receive_link_speed_bps
-                .filter(|&bps| bps > 0 && bps < u64::MAX)
-                .map(|bps| bps as f64 / 1_000_000.0)
-        });
+    let link_speed_mbps = effective_wifi.as_ref().and_then(|w| w.rx_mbps).or_else(|| {
+        primary
+            .receive_link_speed_bps
+            .filter(|&bps| bps > 0 && bps < u64::MAX)
+            .map(|bps| bps as f64 / 1_000_000.0)
+    });
 
     // 指纹有意排除 RSSI/速率等瞬时抖动项，只在接入类型、接口、IP、网关、DNS、VPN 或 SSID 变化时翻转。
     // Exclude volatile RSSI/speed metrics so fingerprint flips only on real network transitions.
@@ -343,7 +340,8 @@ fn sockaddr_to_ip(
     }
     unsafe {
         let family = (*addr.lpSockaddr).sa_family;
-        if family == AF_INET && (addr.iSockaddrLength as usize) >= std::mem::size_of::<SOCKADDR_IN>()
+        if family == AF_INET
+            && (addr.iSockaddrLength as usize) >= std::mem::size_of::<SOCKADDR_IN>()
         {
             let sa = &*(addr.lpSockaddr as *const SOCKADDR_IN);
             let bytes = sa.sin_addr.S_un.S_addr.to_ne_bytes();
@@ -699,7 +697,12 @@ mod tests {
             true,
         );
         wsl.gateways.clear();
-        let mut tun = adapter("Meta", "Wintun Userspace Tunnel", IF_TYPE_PROP_VIRTUAL, true);
+        let mut tun = adapter(
+            "Meta",
+            "Wintun Userspace Tunnel",
+            IF_TYPE_PROP_VIRTUAL,
+            true,
+        );
         tun.ipv4_index = 42;
         tun.local_ips = vec!["198.18.0.1".into()];
         let wifi_down = adapter("WLAN", "Intel Wi-Fi 6E", IF_TYPE_IEEE80211, false);
@@ -715,14 +718,30 @@ mod tests {
         let mut wlan = adapter("WLAN", "Intel Wi-Fi 6E", IF_TYPE_IEEE80211, true);
         wlan.ipv4_index = 12;
 
-        let s1 = summarize_adapters(&[wlan.clone()], Some(12), Some(wifi_health("Office-5G", -58)), 1_000);
-        let s2 = summarize_adapters(&[wlan.clone()], Some(12), Some(wifi_health("Office-5G", -63)), 2_000);
+        let s1 = summarize_adapters(
+            &[wlan.clone()],
+            Some(12),
+            Some(wifi_health("Office-5G", -58)),
+            1_000,
+        );
+        let s2 = summarize_adapters(
+            &[wlan.clone()],
+            Some(12),
+            Some(wifi_health("Office-5G", -63)),
+            2_000,
+        );
         let s3 = summarize_adapters(&[wlan], Some(12), Some(wifi_health("Home-5G", -55)), 3_000);
 
         assert!(s1.connected && s1.is_wifi);
         assert_eq!(s1.transport_label, "Wi-Fi");
-        assert_eq!(s1.fingerprint, s2.fingerprint, "RSSI jitter must keep fingerprint stable");
-        assert_ne!(s1.fingerprint, s3.fingerprint, "SSID switch must flip fingerprint");
+        assert_eq!(
+            s1.fingerprint, s2.fingerprint,
+            "RSSI jitter must keep fingerprint stable"
+        );
+        assert_ne!(
+            s1.fingerprint, s3.fingerprint,
+            "SSID switch must flip fingerprint"
+        );
     }
 
     #[test]
@@ -730,12 +749,22 @@ mod tests {
         let mut wlan = adapter("WLAN", "Intel Wi-Fi 6E", IF_TYPE_IEEE80211, true);
         wlan.ipv4_index = 12;
         wlan.dns_servers = vec!["192.168.1.1".into()];
-        let mut tun = adapter("Meta", "Wintun Userspace Tunnel", IF_TYPE_PROP_VIRTUAL, true);
+        let mut tun = adapter(
+            "Meta",
+            "Wintun Userspace Tunnel",
+            IF_TYPE_PROP_VIRTUAL,
+            true,
+        );
         tun.ipv4_index = 42;
         tun.local_ips = vec!["198.18.0.1".into()];
         tun.dns_servers = vec!["198.18.0.2".into()];
 
-        let snap = summarize_adapters(&[wlan, tun], Some(42), Some(wifi_health("Studio", -54)), 5_000);
+        let snap = summarize_adapters(
+            &[wlan, tun],
+            Some(42),
+            Some(wifi_health("Studio", -54)),
+            5_000,
+        );
         assert!(snap.connected);
         assert!(snap.is_wifi);
         assert!(snap.is_vpn);

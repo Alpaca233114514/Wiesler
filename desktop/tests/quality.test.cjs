@@ -120,7 +120,6 @@ test('jitter, proxy dimension, performance profiles, and sliding history buffer 
   assert.equal(Q.resolvePerformanceMode('unknown').code, 'balanced');
 });
 
-<<<<<<< HEAD
 test('ssh relay integrates as 5th weighted dimension with normalized breakdown and cap analysis', () => {
   const res = Q.evaluate({
     nowMs: 6000,

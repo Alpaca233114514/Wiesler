@@ -34,10 +34,10 @@ fn start(state: &State, seconds: u32, policy: Policy) -> Result<View, String> {
         return Err("请选择 30 秒或 2 分钟".into());
     }
     let mut capture = state.0.lock().map_err(|_| "DNS 采集状态不可用")?;
-    if let Some(current) = capture.as_ref() {
-        if current.snapshot().running {
-            return Ok(view(current.snapshot(), policy));
-        }
+    if let Some(current) = capture.as_ref()
+        && current.snapshot().running
+    {
+        return Ok(view(current.snapshot(), policy));
     }
     let next = Capture::start_auto(seconds)?;
     let report = next.snapshot();
