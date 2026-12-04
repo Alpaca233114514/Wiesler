@@ -3,6 +3,7 @@ mod commands;
 mod discovery;
 mod dns_capture;
 mod packet_loss;
+mod remote_flow;
 mod rf;
 use std::{fs::OpenOptions, io::Write, path::PathBuf};
 
@@ -87,6 +88,7 @@ fn main() {
     log("starting desktop");
     let result = tauri::Builder::default()
         .manage(dns_capture::State::default())
+        .manage(remote_flow::State::default())
         .manage(rf::State::default())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
@@ -96,6 +98,10 @@ fn main() {
                     if let Some(capture) = capture.as_mut() {
                         capture.stop();
                     }
+                }
+                let remote = window.state::<remote_flow::State>();
+                if let Ok(mut manager) = remote.0.lock() {
+                    manager.stop();
                 }
             }
         })
@@ -114,6 +120,12 @@ fn main() {
             commands::sessions,
             commands::diagnose,
             packet_loss::ping,
+            remote_flow::remote_discover_ssh_hosts,
+            remote_flow::remote_encrypt_key_to_env,
+            remote_flow::remote_check_env_key,
+            remote_flow::remote_flow_start,
+            remote_flow::remote_flow_snapshot,
+            remote_flow::remote_flow_stop,
             rf::rf_probe,
             rf::rf_reset
         ])

@@ -89,6 +89,7 @@
       proxyEgress: homeState.proxyEgress,
       proxyEgressError: homeState.proxyEgressError,
       rfReport,
+      remoteFlow: window.RemoteFlowUI?.getSnapshot?.() || null,
       controllerEnabled: Boolean(activeController),
       controllerHealthy: Boolean(activeController && controllerFrame && !controllerFrame.error),
       activeFlowCount: current ? flows.length : null,
@@ -154,9 +155,48 @@
         cell.onclick = () => {
           if (dim.id === 'access_signal' || dim.id === 'latency_stability') selectView('monitor');
           else if (dim.id === 'reachability_dns') selectView('privacy');
+          else if (dim.id === 'ssh_relay') selectView('server');
           else selectView('settings');
         };
         dimBox.append(cell);
+      }
+    }
+
+    const wa = snapshot.weightedAnalysis;
+    if (wa) {
+      if ($('home-weighted-formula')) {
+        const capText = wa.appliedCaps?.length
+          ? ` · 触发封顶 ≤${wa.appliedCaps.at(-1).cap}（${wa.appliedCaps.map(c => c.label).join(' / ')}）`
+          : ' · 无封顶扣减';
+        $('home-weighted-formula').textContent = `归一化加权 ${wa.rawWeightedScore.toFixed(1)} → 总分 ${wa.finalScore}${capText}`;
+      }
+      const wBox = $('home-weighted-breakdown');
+      if (wBox) {
+        wBox.replaceChildren();
+        for (const item of wa.breakdown || []) {
+          const row = text('div', '', `home-weight-row${wa.dominantDrag?.id === item.id ? ' is-drag' : ''}${item.available ? '' : ' is-unmeasured'}`);
+          const top = text('div', '', 'home-weight-top');
+          top.append(
+            text('span', item.label, 'home-weight-name'),
+            text('span', item.available ? `${item.score} 分` : '未测', 'home-weight-score'),
+            text('span', item.available ? `权重 ${item.baseWeightPct}% → 实效 ${item.effectiveWeightPct}%` : `基础权重 ${item.baseWeightPct}% · 不计分母`, 'home-weight-pct'),
+            text('span', item.available ? `贡献 +${item.contribution.toFixed(1)} / 扣减 -${item.deduction.toFixed(1)}` : '—', 'home-weight-contrib')
+          );
+          const track = text('div', '', 'home-weight-track');
+          const fill = text('div', '', 'home-weight-fill');
+          fill.setAttribute('data-tone', !item.available ? 'neutral' : item.score >= 80 ? 'ok' : item.score >= 55 ? 'warn' : 'danger');
+          fill.setAttribute('style', `width:${item.available ? Math.max(2, Math.min(100, item.score)) : 0}%`);
+          track.append(fill);
+          row.append(top, track);
+          wBox.append(row);
+        }
+      }
+      const pa = wa.pathAttribution;
+      if (pa) {
+        if ($('home-path-attribution')) $('home-path-attribution').setAttribute('data-scope', pa.scope || 'balanced');
+        if ($('home-path-title')) $('home-path-title').textContent = pa.title || '等待综合采样';
+        if ($('home-path-detail')) $('home-path-detail').textContent = pa.detail || '';
+        if ($('home-path-suggestion')) $('home-path-suggestion').textContent = pa.suggestion ? `建议：${pa.suggestion}` : '';
       }
     }
 
@@ -544,19 +584,21 @@
   function selectView(next) {
     if(view!==next)$('workspace-content').scrollTop=0;
     view=next;
-    for(const name of ['home','graph','monitor','diagnostics','privacy','settings']){
+    for(const name of ['home','graph','monitor','server','diagnostics','privacy','settings']){
       $(`view-${name}`)?.classList.toggle('active',name===view);
       $(`view-${name}`)?.setAttribute('aria-pressed',String(name===view));
     }
     if($('home-view'))$('home-view').hidden=view!=='home';
+    if($('server-view'))$('server-view').hidden=view!=='server';
     $('privacy-view').hidden=view!=='privacy';$('graph-view').hidden=view!=='graph';$('monitor-view').hidden=view!=='monitor';$('diagnostics').hidden=view!=='diagnostics';$('settings').hidden=view!=='settings';
     renderStatus();
     if(view==='home')renderHome();
     if(view==='graph')render();
+    if(view==='server')window.RemoteFlowUI?.onViewActivated?.();
     if(view==='diagnostics')window.MonitorTools.discoverDatabases?.();
     if(view==='privacy'&&dnsCapture)pollDns();
   }
-  for(const name of ['home','graph','monitor','diagnostics','privacy','settings'])if($(`view-${name}`))$(`view-${name}`).onclick=()=>selectView(name);
+  for(const name of ['home','graph','monitor','server','diagnostics','privacy','settings'])if($(`view-${name}`))$(`view-${name}`).onclick=()=>selectView(name);
   if($('home-check-btn'))$('home-check-btn').onclick=runHomeQualityCheck;
   if($('home-monitor-toggle'))$('home-monitor-toggle').onclick=()=>{
     const loss=window.MonitorTools?.getLossStats?.();
@@ -568,6 +610,7 @@
     if($(id))$(id).onclick=()=>{window.MonitorTools?.setLossTarget?.(ip);renderHome();};
   }
   window.MonitorTools?.onChange?.(()=>renderHome());
+  window.RemoteFlowUI?.onChange?.(()=>renderHome());
   function render() {
     const flows=visible();
     if(!flows.some(f=>f.id===selected))selected=flows[0]?.id || null;
