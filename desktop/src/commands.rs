@@ -80,6 +80,40 @@ pub async fn probe_https_204() -> Result<wiesler::probes::egress::HttpsProbeResu
 }
 
 #[tauri::command]
+pub async fn check_update(
+    controller: Option<String>,
+    include_prerelease: Option<bool>,
+) -> Result<wiesler::probes::update::UpdateCheckResult, String> {
+    // 若当前已连接 Mihomo 控制器则解析其本地代理作为回退路由；控制器不可用时仍保留直连检查。
+    // Resolve local proxy from active Mihomo controller as fallback; never block direct checks if unavailable.
+    let proxy = if let Some(controller) = controller.filter(|s| !s.trim().is_empty()) {
+        let secret = wiesler::config::controller_secret(&controller);
+        match ControllerConfig::new(&controller, secret.as_deref(), Duration::from_secs(2))
+            .ok()
+            .and_then(|cfg| Mihomo::new(cfg).ok())
+        {
+            Some(probe) => probe.http_proxy_address().await.ok().flatten(),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let include_prerelease = include_prerelease.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        wiesler::probes::update::check(proxy.as_deref(), include_prerelease)
+    })
+    .await
+    .map_err(|_| "检查更新任务失败".to_string())?
+}
+
+#[tauri::command]
+pub async fn open_release_url(url: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || wiesler::probes::update::open_release_url(&url))
+        .await
+        .map_err(|_| "打开链接任务失败".to_string())?
+}
+
+#[tauri::command]
 pub async fn egress_address(
     controller: Option<String>,
     via_proxy: bool,
@@ -568,5 +602,18 @@ mod tests {
         assert!(!report.databases[0].path.starts_with(r"\\?\"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_release_url_rejects_untrusted_targets() {
+        assert!(
+            tauri::async_runtime::block_on(open_release_url(
+                "https://example.com/malicious".into()
+            ))
+            .is_err()
+        );
+        assert!(
+            tauri::async_runtime::block_on(open_release_url("javascript:alert(1)".into())).is_err()
+        );
     }
 }

@@ -977,6 +977,7 @@
           </button>
           <button type="button" id="settings-tab-about" data-settings-tab="about" role="tab" aria-selected="false" tabindex="-1">
             <span>关于</span>
+            <span id="settings-summary-about" class="settings-tab-meta">v0.1.1</span>
           </button>
         </div>
 
@@ -1056,6 +1057,31 @@
               </div>
             </div>
             <p class="about-note">本程序仅在本地读取系统连接表、Mihomo 只读接口、ICMP/HTTPS/DNS 探针及 Wi-Fi/ADB 射频遥测，不上传任何隐私数据，不改写代理路由规则。</p>
+
+            <div class="settings-hairline"></div>
+
+            <div class="settings-row-head">
+              <strong>检查更新</strong>
+              <span class="panel-sub">按需只读查询 GitHub Releases，不静默联网、不自动覆盖本地程序</span>
+            </div>
+            <div class="update-actions">
+              <button id="update-check" type="button" class="btn-primary">检查更新</button>
+              <button id="update-open-release" type="button" class="btn-subtle" hidden>前往发布页</button>
+              <label class="animation-setting update-prerelease-toggle">
+                <input id="update-include-prerelease" type="checkbox">
+                <span>包含预发布版本</span>
+              </label>
+            </div>
+            <p id="update-status" class="update-status" data-tone="neutral" aria-live="polite" aria-atomic="true">点击「检查更新」核对 GitHub Releases 最新版本。</p>
+            <div id="update-details" class="update-card" hidden>
+              <div class="update-card-head">
+                <strong id="update-version-title"></strong>
+                <span id="update-channel-pill" class="state-pill"></span>
+              </div>
+              <p id="update-meta" class="panel-sub"></p>
+              <div id="update-assets" class="update-assets" hidden></div>
+              <pre id="update-notes" class="update-notes" hidden></pre>
+            </div>
           </div>
         </div>
       </section>

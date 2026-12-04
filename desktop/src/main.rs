@@ -115,6 +115,8 @@ fn main() {
             commands::egress_address,
             commands::inspect_dns,
             commands::probe_https_204,
+            commands::check_update,
+            commands::open_release_url,
             dns_capture::dns_capture_start,
             dns_capture::dns_capture_snapshot,
             dns_capture::dns_capture_probe,

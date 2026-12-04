@@ -16,6 +16,7 @@
   let systemCurrent = null, systemError = null, systemBusy = false, systemTimer, controllerFrame = null;
   let egressGeneration = 0, replayFrames = null, animationEnabled = true, userPulsePreference = true;
   let discovering = false, scanPromise = null, discoveryMessage = '';
+  let updateBusy = false, updateGeneration = 0, latestReleaseUrl = '';
   let perfMode = Q?.resolvePerformanceMode?.(readStorage('wiesler.performanceMode')) || {
     code: 'balanced', label: '均衡模式', summary: '1s 活跃采样 · RF 异常自动提速 · 兼顾响应与占用（推荐）',
     activeTickMs: 1000, systemTickMs: 3000, icmpIntervalMs: 1000, rfSteadyPollMs: 6000, rfEscalatedPollMs: 3000, allowPulseAnimation: true
@@ -1055,6 +1056,132 @@
   applyPerformanceMode(perfMode.code, false);
   applyThemeMode(themeMode.code, false);
   selectSettingsTab('controller');
+
+  function formatReleaseTime(iso) {
+    if (!iso) return '发布时间未知';
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return iso;
+    const d = new Date(ms);
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function renderUpdateResult(result) {
+    const statusEl = $('update-status'), detailsEl = $('update-details'), openBtn = $('update-open-release');
+    const summaryEl = $('settings-summary-about');
+    latestReleaseUrl = result.release_url || '';
+    const channel = result.prerelease ? '预发布版' : '正式版';
+    let tone = 'ok', headline = '';
+    if (result.status === 'update_available') {
+      tone = 'info';
+      headline = `发现新版本 ${result.latest_tag}（当前 v${result.current_version}）`;
+      if (summaryEl) summaryEl.textContent = '有新版本';
+    } else if (result.status === 'ahead_of_latest') {
+      tone = 'neutral';
+      headline = `当前版本 v${result.current_version} 高于远端最新 ${result.latest_tag}`;
+      if (summaryEl) summaryEl.textContent = `v${result.current_version}`;
+    } else {
+      tone = 'ok';
+      headline = `当前已是最新版本 v${result.current_version}`;
+      if (summaryEl) summaryEl.textContent = `v${result.current_version}`;
+    }
+    if (statusEl) {
+      statusEl.textContent = headline;
+      statusEl.setAttribute('data-tone', tone);
+    }
+    if (openBtn) {
+      openBtn.hidden = !latestReleaseUrl;
+      openBtn.textContent = result.status === 'update_available' ? '前往下载更新' : '前往发布页';
+    }
+    if (!detailsEl) return;
+    detailsEl.hidden = false;
+    if ($('update-version-title')) {
+      $('update-version-title').textContent = result.release_name || `Wiesler ${result.latest_tag}`;
+    }
+    if ($('update-channel-pill')) {
+      $('update-channel-pill').textContent = channel;
+      $('update-channel-pill').setAttribute('data-tone', result.prerelease ? 'warning' : 'ok');
+    }
+    if ($('update-meta')) {
+      const route = result.via_proxy ? '经本机代理查询' : '系统直连查询';
+      $('update-meta').textContent = `远端 ${result.latest_tag} · ${formatReleaseTime(result.published_at)} · ${route}`;
+    }
+    const assetsEl = $('update-assets');
+    if (assetsEl) {
+      assetsEl.replaceChildren();
+      const matched = (result.assets || []).filter(a => /windows|\.zip$|sha256/i.test(a.name));
+      const shownAssets = matched.length ? matched : (result.assets || []).slice(0, 4);
+      for (const asset of shownAssets) {
+        const label = asset.size > 0 ? `${asset.name} (${M.bytes(asset.size)})` : asset.name;
+        assetsEl.append(text('span', label, 'update-asset-chip'));
+      }
+      assetsEl.hidden = shownAssets.length === 0;
+    }
+    const notesEl = $('update-notes');
+    if (notesEl) {
+      const notes = (result.notes || '').trim();
+      notesEl.textContent = notes;
+      notesEl.hidden = !notes;
+    }
+  }
+
+  async function checkForUpdates() {
+    if (updateBusy) return;
+    const statusEl = $('update-status'), checkBtn = $('update-check');
+    if (!invoke) {
+      if (statusEl) {
+        statusEl.textContent = '检查更新请使用 Wiesler 桌面程序。';
+        statusEl.setAttribute('data-tone', 'warn');
+      }
+      return;
+    }
+    updateBusy = true;
+    const token = ++updateGeneration;
+    if (checkBtn) {
+      checkBtn.disabled = true;
+      checkBtn.textContent = '检查中…';
+    }
+    try {
+      const includePrerelease = Boolean($('update-include-prerelease')?.checked);
+      const result = await invoke('check_update', {
+        controller: activeController || null,
+        includePrerelease
+      });
+      if (token !== updateGeneration) return;
+      renderUpdateResult(result);
+    } catch (error) {
+      if (token !== updateGeneration) return;
+      const msg = error?.message || String(error);
+      if (statusEl) {
+        statusEl.textContent = `检查更新失败：${msg}`;
+        statusEl.setAttribute('data-tone', 'danger');
+      }
+    } finally {
+      if (token === updateGeneration) {
+        updateBusy = false;
+        if (checkBtn) {
+          checkBtn.disabled = false;
+          checkBtn.textContent = '检查更新';
+        }
+      }
+    }
+  }
+
+  async function openLatestRelease() {
+    if (!invoke || !latestReleaseUrl) return;
+    try {
+      await invoke('open_release_url', { url: latestReleaseUrl });
+    } catch (error) {
+      const statusEl = $('update-status');
+      if (statusEl) {
+        statusEl.textContent = `无法打开链接：${error?.message || String(error)}`;
+        statusEl.setAttribute('data-tone', 'danger');
+      }
+    }
+  }
+
+  if ($('update-check')) $('update-check').onclick = checkForUpdates;
+  if ($('update-open-release')) $('update-open-release').onclick = openLatestRelease;
   $('flow-animation').onchange=()=>{
     userPulsePreference = $('flow-animation').checked;
     animationEnabled = userPulsePreference;

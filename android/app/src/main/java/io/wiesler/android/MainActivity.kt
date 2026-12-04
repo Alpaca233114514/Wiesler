@@ -30,6 +30,7 @@ import io.wiesler.android.ui.BannerTone
 import io.wiesler.android.ui.EgressUiState
 import io.wiesler.android.ui.PacketLossUiState
 import io.wiesler.android.ui.TopBannerMessage
+import io.wiesler.android.ui.UpdateUiState
 import io.wiesler.android.ui.WieslerActions
 import io.wiesler.android.ui.WieslerAppShell
 import io.wiesler.android.ui.WieslerExpressiveTheme
@@ -121,6 +122,7 @@ class MainActivity : ComponentActivity() {
     private var probeResult = "按需检查 HTTPS 连通性"
     private var egressGeneration = 0
     private var privacyRunGeneration = 0
+    private var updateGeneration = 0
     private var lastPersistedAt = 0L
     private var historyDirty = false
     private var lastSystemProbeAt = 0L
@@ -560,6 +562,11 @@ class MainActivity : ComponentActivity() {
         onSetControllerDialog = { open -> uiState = uiState.copy(showControllerDialog = open) },
         onSetExitsDialog = { open -> uiState = uiState.copy(showExitsDialog = open) },
         onSetScopeDialog = { open -> uiState = uiState.copy(showScopeDialog = open) },
+        onCheckUpdate = { checkForUpdates() },
+        onToggleIncludePrerelease = { include ->
+            uiState = uiState.copy(update = uiState.update.copy(includePrerelease = include))
+        },
+        onOpenReleaseUrl = { url -> openReleaseUrl(url) },
         onDismissBanner = { id -> dismissTopBanner(id) }
     )
 
@@ -582,6 +589,74 @@ class MainActivity : ComponentActivity() {
     private fun dismissTopBanner(id: Long) {
         if (uiState.topBanner?.id == id) {
             uiState = uiState.copy(topBanner = null)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun appVersionName(): String = runCatching {
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0))
+        } else {
+            packageManager.getPackageInfo(packageName, 0)
+        }
+        info.versionName
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.1.1"
+
+    private fun checkForUpdates() {
+        if (uiState.update.busy) return
+        val token = ++updateGeneration
+        val includePrerelease = uiState.update.includePrerelease
+        val currentVersion = appVersionName()
+        val activeController = if (controllerEnabled) controller else null
+        val activeSecret = if (controllerEnabled) secret else ""
+        uiState = uiState.copy(
+            update = uiState.update.copy(busy = true, error = null)
+        )
+        worker.execute {
+            val proxyPort = activeController?.let { addr ->
+                EgressProbe.fetchMihomoProxyPort(addr, activeSecret).getOrNull()
+            }
+            val result = UpdateChecker.check(
+                currentVersion = currentVersion,
+                proxyPort = proxyPort,
+                includePrerelease = includePrerelease
+            )
+            handler.post {
+                if (isDestroyed || token != updateGeneration) return@post
+                result.fold(
+                    onSuccess = { info ->
+                        uiState = uiState.copy(
+                            update = UpdateUiState(
+                                busy = false,
+                                includePrerelease = includePrerelease,
+                                result = info,
+                                error = null
+                            )
+                        )
+                    },
+                    onFailure = { err ->
+                        uiState = uiState.copy(
+                            update = uiState.update.copy(
+                                busy = false,
+                                error = err.message ?: "检查更新失败"
+                            )
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    private fun openReleaseUrl(rawUrl: String) {
+        val safeUrl = UpdateChecker.validateReleaseUrl(rawUrl)
+        if (safeUrl == null) {
+            showTopBanner("链接被安全策略拦截", "仅允许打开 Wiesler 官方 GitHub 发布页", BannerTone.WARNING)
+            return
+        }
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)))
+        }.onFailure {
+            showTopBanner("无法打开浏览器", "请手动前往 GitHub Releases 页面查看", BannerTone.ERROR)
         }
     }
 
