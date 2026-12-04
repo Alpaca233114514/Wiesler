@@ -21,7 +21,7 @@ test('desktop and Android field conventions preserve IPv6 endpoints',()=>{
   const f=M.normalize({id:'v6',metadata:{sourceIP:'::1',sourcePort:5555,destinationIP:'2001:db8::1',destinationPort:443}});
   assert.equal(f.destination,'[2001:db8::1]:443');assert.equal(f.source,'[::1]:5555');
 });
-function setup(invoke, discovery = async()=>({controllers:[],scanned:0}), system = async()=>({sockets:[],observed_at_utc:1000}), egress = async()=>({ip:'203.0.113.1',observed_at:1000}), databases = async()=>({databases:[],scanned_dirs:[]})){
+function setup(invoke, discovery = async()=>({controllers:[],scanned:0}), system = async()=>({sockets:[],observed_at_utc:1000}), egress = async()=>({ip:'203.0.113.1',observed_at:1000}), databases = async()=>({databases:[],scanned_dirs:[]}), network = async()=>({connected:true,transport_kind:'ethernet',transport_label:'以太网',is_wifi:false,is_ethernet:true,is_vpn:false,interface_name:'以太网',dns_servers:['223.5.5.5'],wifi:null,fingerprint:'online|ethernet|if=以太网'})){
   class Element{
     constructor(){this.value='';this.textContent='';this.children=[];this.dataset={};this.attrs={};this.classList={toggle(){}};}
     append(...nodes){for(const node of nodes){node.parent=this;this.children.push(node);}}replaceChildren(...nodes){for(const node of this.children)node.parent=null;this.children=[];this.append(...nodes);}
@@ -37,14 +37,20 @@ function setup(invoke, discovery = async()=>({controllers:[],scanned:0}), system
     removeItem: k => { storage.delete(k); }
   };
   const colorSchemeMeta = { content: 'light dark' };
-  const window={SiteDictionary,StudioModel:M,PrivacyModel:require('../ui/privacy-model.js'),QualityModel:require('../ui/quality-model.js'),localStorage,navigator:{onLine:true},innerWidth:1360,addEventListener(){},matchMedia:()=>({matches:false}),__TAURI__:invoke?{core:{invoke:(command,args)=>command==='discover_controllers'?discovery():command==='system_snapshot'?system():command==='egress_address'?egress(args):command==='discover_databases'?databases(args):invoke(command,args)}}:null};
+  const tauriEvents = {};
+  const winListeners = {};
+  const window={SiteDictionary,StudioModel:M,PrivacyModel:require('../ui/privacy-model.js'),QualityModel:require('../ui/quality-model.js'),localStorage,navigator:{onLine:true},innerWidth:1360,addEventListener:(event,fn)=>{(winListeners[event] ||= []).push(fn);},matchMedia:()=>({matches:false}),__TAURI__:invoke?{core:{invoke:(command,args)=>command==='discover_controllers'?discovery():command==='system_snapshot'?system():command==='system_network'?network():command==='egress_address'?egress(args):command==='discover_databases'?databases(args):invoke(command,args)},event:{listen:async(name,fn)=>{(tauriEvents[name] ||= []).push(fn);return ()=>{};}}}:null};
   const listeners={};
   const context=vm.createContext({window,document:{hidden:false,getElementById:get,createElement:()=>new Element(),createElementNS:()=>new Element(),querySelector:sel=>sel==='meta[name="color-scheme"]'?colorSchemeMeta:null,querySelectorAll:()=>[],addEventListener:(event,fn)=>{(listeners[event] ||= []).push(fn);}},setTimeout:(fn,delay)=>{timers.set(++timerId,{fn,delay});return timerId;},clearTimeout:id=>timers.delete(id)});
   vm.runInContext(fs.readFileSync('desktop/ui/monitor-tools.js','utf8'),context);
   vm.runInContext(fs.readFileSync('desktop/ui/studio.js','utf8'),context);
   get('controller').value='http://127.0.0.1:9090';
   const content=el=>[el.textContent,...el.children.map(content)].join(' ');
-  return {get,content,storage,colorSchemeMeta,timers,hide:hidden=>{context.document.hidden=hidden;for(const fn of listeners.visibilitychange||[])fn();},tick:async()=>{const [id,item]=[...timers.entries()].find(([,t])=>t.delay===1000)||[...timers.entries()].find(([,t])=>t.delay===250)||[];if(item){const due=[...timers.entries()].filter(([,t])=>t.delay===item.delay);await Promise.all(due.map(([key,t])=>{timers.delete(key);return t.fn();}));}}};
+  const runTimersByDelay = async delay => {
+    const due=[...timers.entries()].filter(([,t])=>t.delay===delay);
+    await Promise.all(due.map(([key,t])=>{timers.delete(key);return t.fn();}));
+  };
+  return {get,content,storage,colorSchemeMeta,timers,emitNetwork:payload=>{for(const fn of tauriEvents['network-changed']||[])fn({payload});},fireWindow:event=>{for(const fn of winListeners[event]||[])fn();},runTimersByDelay,hide:hidden=>{context.document.hidden=hidden;for(const fn of listeners.visibilitychange||[])fn();},tick:async()=>{const [id,item]=[...timers.entries()].find(([,t])=>t.delay===1000)||[...timers.entries()].find(([,t])=>t.delay===250)||[];if(item){const due=[...timers.entries()].filter(([,t])=>t.delay===item.delay);await Promise.all(due.map(([key,t])=>{timers.delete(key);return t.fn();}));}}};
 }
 test('freeze keeps inspector evidence fixed while collection advances, then resumes',async()=>{
   const ui=await setupWithSamples();ui.get('freeze').onclick();const before=ui.content(ui.get('inspect-content'));
@@ -658,6 +664,67 @@ test('home dashboard runs progressive quality check, updates power profiles, and
   ui.get('theme-mode-system').onclick();
   assert.equal(ui.storage.has('wiesler.theme'),false);
   assert.equal(ui.colorSchemeMeta.content,'light dark');
+});
+
+test('network-changed from offline to Wi-Fi clears stale state and auto-rechecks without manual click',async()=>{
+  const calls=[];
+  let currentNet={connected:false,transport_kind:'offline',transport_label:'未连接网络',is_wifi:false,is_ethernet:false,is_vpn:false,interface_name:null,dns_servers:[],wifi:null,fingerprint:'offline'};
+  let egressOk=false;
+  const ui=setup(
+    async command=>{
+      calls.push(command);
+      if(command==='probe_https_204')return {observed_at:2000,status_code:204,latency_ms:42,ok:true,error:null};
+      if(command==='inspect_dns')return {observedAt:2000,resolvers:[{server:'192.168.1.1'}],queries:[{server:'192.168.1.1',domain:'example.com',addresses:['93.184.216.34'],elapsedMs:14,error:null}]};
+      if(command==='rf_probe')return {observed_at_ms:2000,wifi:{available:true,ssid:'Home-5G',rssi_dbm:-54,signal_percent:92,channel:149,rx_mbps:866,bottleneck:false,summary:'Home-5G'},adb_connected:false,score:0,severity:'clear',severity_label:'正常',slots:[],recent_events:[],attribution:{cause:'HEALTHY',confidence:'high',title:'链路正常',detail:'无异常',suggestion:''}};
+      if(command==='ping')return {outcome:'reply',rtt_ms:15,message:'ok'};
+      return {...snapshot(0),observed_at:2000,http_status:200};
+    },
+    undefined,
+    undefined,
+    async()=>{
+      if(!egressOk)throw new Error('出口探测超时');
+      return {ip:'203.0.113.88',observed_at:2000};
+    },
+    undefined,
+    async()=>currentNet
+  );
+  await flush();
+  assert.equal(ui.get('home-link-status').textContent,'离线');
+  assert.equal(ui.get('home-score').textContent,'0');
+
+  egressOk=true;
+  currentNet={
+    connected:true,
+    transport_kind:'wifi',
+    transport_label:'Wi-Fi',
+    is_wifi:true,
+    is_ethernet:false,
+    is_vpn:false,
+    interface_name:'WLAN',
+    dns_servers:['192.168.1.1'],
+    wifi:{available:true,ssid:'Home-5G',rssi_dbm:-54,signal_percent:92,channel:149,rx_mbps:866,bottleneck:false,summary:'Home-5G'},
+    fingerprint:'online|wifi|vpn=false:|if=WLAN|ips=192.168.1.8|gw=192.168.1.1|dns=192.168.1.1|ssid=Home-5G'
+  };
+  ui.emitNetwork({snapshot:currentNet,network_switched:true});
+  assert.match(ui.get('home-link-status').textContent,/Wi-Fi.*Home-5G/);
+  assert.notEqual(ui.get('home-score').textContent,'0');
+
+  await ui.runTimersByDelay(800);
+  await flush();
+  assert.ok(calls.includes('probe_https_204'));
+  assert.ok(calls.includes('inspect_dns'));
+  assert.ok(calls.includes('rf_probe'));
+  assert.equal(calls.filter(c=>c==='ping').length,3);
+  assert.equal(ui.get('egress-system-ip').textContent,'203.0.113.88');
+  assert.ok(Number(ui.get('home-score').textContent)>=90);
+
+  // 断网后立即切回离线并取消挂起复测 / Going offline clears probes immediately and cancels auto-recheck.
+  const offlineNet={connected:false,transport_kind:'offline',transport_label:'未连接网络',is_wifi:false,is_ethernet:false,is_vpn:false,interface_name:null,dns_servers:[],wifi:null,fingerprint:'offline'};
+  currentNet=offlineNet;
+  ui.emitNetwork({snapshot:offlineNet,network_switched:true});
+  assert.equal(ui.get('home-link-status').textContent,'离线');
+  assert.equal(ui.get('home-score').textContent,'0');
+  assert.equal(ui.get('egress-system-ip').textContent,'—');
 });
 
 async function setupWithSamples(){

@@ -292,6 +292,42 @@
     pollLoss(lossGeneration,targetIp);
     return true;
   }
+  function clearLossSamples(reason = '网络已切换，重新采样中…') {
+    lossSamples = [];
+    if (!lossRunning) {
+      lossGeneration++;
+      if ($('loss-status')) $('loss-status').textContent = reason;
+    } else if ($('loss-status')) {
+      $('loss-status').textContent = `${($('loss-target')?.value || '1.1.1.1').trim() || '1.1.1.1'} · ${reason}`;
+    }
+    renderLoss();
+  }
+  function syncLocalWifi(wifi) {
+    if (!wifi && lastRfReport?.wifi) {
+      lastRfReport = {
+        ...lastRfReport,
+        wifi: {
+          available: false,
+          ssid: null,
+          rssi_dbm: null,
+          signal_percent: null,
+          channel: null,
+          rx_mbps: null,
+          tx_mbps: null,
+          bottleneck: false,
+          summary: '未检测到已连接的 Wi-Fi 网卡'
+        }
+      };
+      renderRfReport(lastRfReport);
+      notifyChange();
+      return;
+    }
+    if (wifi && lastRfReport) {
+      lastRfReport = { ...lastRfReport, wifi };
+      renderRfReport(lastRfReport);
+      notifyChange();
+    }
+  }
   function setLossTarget(targetIp) {
     const clean = typeof targetIp === 'string' ? targetIp.trim() : '';
     if (!clean || !isValidUnicastIpv4(clean)) return false;
@@ -561,12 +597,14 @@
     discoverDatabases,
     setControllerHealth,
     getLossStats: computeLossStats,
+    clearLossSamples,
     setLossTarget,
     startLoss,
     stopLoss,
     runSinglePingBurst,
     getRfReport: () => lastRfReport,
     probeRfOnce,
+    syncLocalWifi,
     setPerformanceMode,
     onChange
   };

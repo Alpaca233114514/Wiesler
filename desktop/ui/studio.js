@@ -24,6 +24,11 @@
   let settingsTab = 'controller';
   const qualityHistory = Q?.createHistoryBuffer ? Q.createHistoryBuffer(60) : null;
   const homeState = {
+    systemNetwork: null,
+    networkFingerprint: '',
+    networkEventReady: false,
+    networkPollTimer: null,
+    autoRecheckTimer: null,
     httpsProbe: null,
     dnsInspection: null,
     systemEgress: null,
@@ -66,15 +71,31 @@
   function currentQualityInput() {
     const loss = window.MonitorTools?.getLossStats?.() || { running: false, target: '1.1.1.1', sent: 0, received: 0, lossPercent: null, avgRttMs: null, samples: [] };
     const rfReport = window.MonitorTools?.getRfReport?.() || null;
-    const online = typeof window.navigator?.onLine === 'boolean' ? window.navigator.onLine : true;
-    const validated = homeState.httpsProbe
-      ? Boolean(homeState.httpsProbe.ok)
-      : (homeState.systemEgress ? true : (homeState.systemEgressError && !online ? false : undefined));
-    const transportLabel = rfReport?.wifi?.available ? 'Wi-Fi' : '本机网络';
+    const net = homeState.systemNetwork;
+    const online = net != null
+      ? Boolean(net.connected)
+      : (typeof window.navigator?.onLine === 'boolean' ? window.navigator.onLine : true);
+    const validated = !online
+      ? false
+      : homeState.httpsProbe
+        ? Boolean(homeState.httpsProbe.ok)
+        : (homeState.systemEgress ? true : (homeState.systemEgressError ? false : undefined));
+    const transportLabel = net?.transport_label || (rfReport?.wifi?.available ? 'Wi-Fi' : '本机网络');
     const flows = current?.flows || [];
     return {
       nowMs: Date.now(),
-      link: { connected: online, validated, transportLabel },
+      link: {
+        connected: online,
+        validated,
+        transportLabel,
+        isWifi: Boolean(net?.is_wifi || rfReport?.wifi?.available),
+        isEthernet: Boolean(net?.is_ethernet),
+        isVpn: Boolean(net?.is_vpn),
+        interfaceName: net?.interface_name || null,
+        dnsServers: Array.isArray(net?.dns_servers) ? net.dns_servers : [],
+        linkSpeedMbps: net?.link_speed_mbps ?? null,
+        wifi: net?.wifi || null
+      },
       pingTarget: loss.target,
       pingRunning: loss.running,
       recentPings: loss.samples,
@@ -126,7 +147,13 @@
     $('home-rate-tx').textContent = `↑ ${valid && current.tx != null ? `${M.bytes(current.tx)}/s` : '—'}`;
     const linkPill = $('home-link-status');
     if (linkPill) {
-      const linkText = !input.link.connected ? '离线' : input.link.validated === false ? '未校验' : input.link.transportLabel;
+      const ssid = input.link.wifi?.ssid || input.rfReport?.wifi?.ssid || '';
+      const baseLabel = input.link.isWifi && ssid ? `${input.link.transportLabel} · ${ssid}` : input.link.transportLabel;
+      const linkText = !input.link.connected
+        ? '离线'
+        : input.link.validated === false
+          ? '未校验'
+          : (input.link.isVpn ? `${baseLabel} · VPN` : baseLabel);
       const linkTone = !input.link.connected ? 'danger' : input.link.validated === false ? 'warn' : 'ok';
       linkPill.textContent = linkText;
       linkPill.setAttribute('data-tone', linkTone);
@@ -237,17 +264,131 @@
       meta.textContent = parts.join(' · ');
     }
   }
-  async function runHomeQualityCheck() {
-    if (homeState.checkBusy) return;
+  function invalidateStaleNetworkProbes(offline = false) {
+    clearTimeout(homeState.autoRecheckTimer);
+    homeState.autoRecheckTimer = null;
+    homeState.checkToken++;
+    homeState.checkBusy = false;
+    homeState.httpsProbe = null;
+    homeState.dnsInspection = null;
+    homeState.systemEgress = null;
+    homeState.systemEgressError = null;
+    homeState.proxyEgress = null;
+    homeState.proxyEgressError = null;
+    egressGeneration++;
+    privacyRunToken++;
+    activePrivacy = null;
+    renderActivePrivacy();
+    if ($('home-check-btn')) { $('home-check-btn').disabled = false; $('home-check-btn').textContent = '一键体检'; }
+    for (const route of ['system', 'proxy']) {
+      if ($(`egress-${route}-ip`)) $(`egress-${route}-ip`).textContent = '—';
+      if ($(`egress-${route}-location`)) $(`egress-${route}-location`).textContent = '地理位置未知';
+      if ($(`egress-${route}-status`)) {
+        $(`egress-${route}-status`).textContent = offline
+          ? '设备离线'
+          : (route === 'proxy' && !activeController ? '未连接控制器' : '网络变化，待复测');
+      }
+    }
+    if ($('egress-refresh')) $('egress-refresh').disabled = false;
+    window.MonitorTools?.clearLossSamples?.(offline ? '设备已离线，等待网络恢复' : '网络已切换，准备自动复测…');
+  }
+  function scheduleAutoQualityRecheck(delayMs = 800) {
+    clearTimeout(homeState.autoRecheckTimer);
+    if (!invoke) return;
+    // 网络切换后去抖复检，既避开 DHCP/路由震荡，又能自动刷新全部探针指标。
+    // Debounce auto-recheck after network switches so DHCP/route settles before refreshing all probes.
+    homeState.autoRecheckTimer = setTimeout(() => {
+      homeState.autoRecheckTimer = null;
+      if (document.hidden) return;
+      if (homeState.systemNetwork && !homeState.systemNetwork.connected) return;
+      runHomeQualityCheck({ force: true });
+    }, delayMs);
+  }
+  function applySystemNetworkSnapshot(snapshot, { forceRecheck = false } = {}) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    const prev = homeState.systemNetwork;
+    const prevFp = homeState.networkFingerprint;
+    const nextFp = String(snapshot.fingerprint || (snapshot.connected ? 'online' : 'offline'));
+    const isInitial = !prevFp;
+    const switched = !isInitial && nextFp !== prevFp;
+    const connectedChanged = prev != null && Boolean(prev.connected) !== Boolean(snapshot.connected);
+
+    homeState.systemNetwork = snapshot;
+    homeState.networkFingerprint = nextFp;
+    window.MonitorTools?.syncLocalWifi?.(snapshot.wifi || null);
+
+    if (switched || connectedChanged || forceRecheck) {
+      invalidateStaleNetworkProbes(!snapshot.connected);
+      renderHome();
+      renderStatus();
+      if (snapshot.connected) {
+        scheduleAutoQualityRecheck(800);
+        if (activeController && collecting && !document.hidden && !liveBusy) {
+          clearTimeout(timer);
+          poll(generation);
+        }
+      }
+      return;
+    }
+    renderHome();
+  }
+  async function refreshSystemNetwork({ forceRecheckOnOnline = false } = {}) {
+    if (!invoke) {
+      renderHome();
+      return null;
+    }
+    try {
+      const snap = await invoke('system_network');
+      if (snap && typeof snap === 'object' && 'connected' in snap) {
+        const shouldForce = forceRecheckOnOnline && Boolean(snap.connected) &&
+          (!homeState.systemNetwork || homeState.systemNetwork.fingerprint === snap.fingerprint) &&
+          Boolean(homeState.systemEgressError || homeState.httpsProbe?.error || !homeState.httpsProbe);
+        applySystemNetworkSnapshot(snap, { forceRecheck: shouldForce });
+        return snap;
+      }
+    } catch (_) {}
+    if (forceRecheckOnOnline && window.navigator?.onLine !== false) {
+      invalidateStaleNetworkProbes(false);
+      renderHome();
+      scheduleAutoQualityRecheck(800);
+    } else {
+      renderHome();
+    }
+    return null;
+  }
+  function scheduleNetworkFallbackPoll() {
+    clearTimeout(homeState.networkPollTimer);
+    if (!invoke || homeState.networkEventReady) return;
+    homeState.networkPollTimer = setTimeout(async () => {
+      if (!document.hidden && !homeState.networkEventReady) {
+        await refreshSystemNetwork();
+      }
+      scheduleNetworkFallbackPoll();
+    }, 8000);
+  }
+  async function runHomeQualityCheck({ force = false } = {}) {
+    if (homeState.checkBusy && !force) return;
     if (!invoke) {
       if ($('home-summary')) $('home-summary').textContent = '综合体检请使用 Wiesler 桌面程序。';
       return;
     }
+    clearTimeout(homeState.autoRecheckTimer);
+    homeState.autoRecheckTimer = null;
     homeState.checkBusy = true;
     const token = ++homeState.checkToken;
     if ($('home-check-btn')) { $('home-check-btn').disabled = true; $('home-check-btn').textContent = '体检中…'; }
     const lossStats = window.MonitorTools?.getLossStats?.();
     const tasks = [
+      Promise.resolve(invoke('system_network'))
+        .then(snap => {
+          if (token === homeState.checkToken && snap && typeof snap === 'object' && 'connected' in snap) {
+            homeState.systemNetwork = snap;
+            homeState.networkFingerprint = String(snap.fingerprint || homeState.networkFingerprint);
+            window.MonitorTools?.syncLocalWifi?.(snap.wifi || null);
+            renderHome();
+          }
+        })
+        .catch(() => null),
       Promise.resolve(invoke('probe_https_204'))
         .then(res => { if (token === homeState.checkToken) { homeState.httpsProbe = res; renderHome(); } })
         .catch(err => { if (token === homeState.checkToken) { homeState.httpsProbe = { ok: false, error: err?.message || String(err) }; renderHome(); } }),
@@ -599,7 +740,7 @@
     if(view==='privacy'&&dnsCapture)pollDns();
   }
   for(const name of ['home','graph','monitor','server','diagnostics','privacy','settings'])if($(`view-${name}`))$(`view-${name}`).onclick=()=>selectView(name);
-  if($('home-check-btn'))$('home-check-btn').onclick=runHomeQualityCheck;
+  if($('home-check-btn'))$('home-check-btn').onclick=()=>runHomeQualityCheck({ force: false });
   if($('home-monitor-toggle'))$('home-monitor-toggle').onclick=()=>{
     const loss=window.MonitorTools?.getLossStats?.();
     if(loss?.running)window.MonitorTools?.stopLoss?.();
@@ -1057,9 +1198,23 @@
     renderStatus();renderGraph(visible());
   };
   window.addEventListener('resize',()=>{positions.clear();renderGraph(visible());});
-  document.addEventListener('visibilitychange',()=>{clearTimeout(timer);clearTimeout(systemTimer);generation++;discovering=false;renderStatus();renderGraph(visible());if(document.hidden)return;if(collecting){if(!activeController){discover();return;}rebaseline=true;pollSystem(generation);poll(generation);}});
-  window.addEventListener('online', renderHome);
-  window.addEventListener('offline', renderHome);
+  document.addEventListener('visibilitychange',()=>{clearTimeout(timer);clearTimeout(systemTimer);generation++;discovering=false;renderStatus();renderGraph(visible());if(document.hidden){clearTimeout(homeState.autoRecheckTimer);homeState.autoRecheckTimer=null;return;}refreshSystemNetwork();if(collecting){if(!activeController){discover();return;}rebaseline=true;pollSystem(generation);poll(generation);}});
+  window.addEventListener('online', () => { refreshSystemNetwork({ forceRecheckOnOnline: true }); });
+  window.addEventListener('offline', () => { refreshSystemNetwork(); });
+  if (window.__TAURI__?.event?.listen) {
+    Promise.resolve(
+      window.__TAURI__.event.listen('network-changed', event => {
+        homeState.networkEventReady = true;
+        clearTimeout(homeState.networkPollTimer);
+        const payload = event?.payload;
+        if (payload?.snapshot) {
+          applySystemNetworkSnapshot(payload.snapshot, { forceRecheck: Boolean(payload.network_switched) });
+        }
+      })
+    ).catch(() => { scheduleNetworkFallbackPoll(); });
+  }
   renderHome();
+  refreshSystemNetwork();
+  scheduleNetworkFallbackPoll();
   discover();
 })();

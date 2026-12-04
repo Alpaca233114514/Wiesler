@@ -72,11 +72,20 @@ class MainActivity : ComponentActivity() {
     private var cellularLostAtMs: Long? = null
     private var lastSevereRfBannerAtMs = 0L
     private var cachedSystemLink = SystemLinkSnapshot()
+    private var hasSystemLinkBaseline = false
+    private val systemProbeSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private var lastAppliedSystemProbeSeq = 0L
+    @Volatile private var trackedDefaultNetwork: Network? = null
     private var lastDnsInspection: ActiveDnsInspection? = null
     private var lastHttpsProbe: HttpsProbeSnapshot? = null
     private var qualityCheckBusy = false
     private var qualityCheckGeneration = 0
     private var hasAutoCheckedQuality = false
+    private val autoRecheckRunnable = Runnable {
+        if (isDestroyed || !foreground || !cachedSystemLink.connected) return@Runnable
+        hasAutoCheckedQuality = true
+        runQualityCheck(force = true)
+    }
 
     private var foreground = false
     private var paused = false
@@ -331,7 +340,9 @@ class MainActivity : ComponentActivity() {
         controllerGeneration++
         handler.removeCallbacks(tick)
         handler.removeCallbacks(publishRunnable)
+        handler.removeCallbacks(autoRecheckRunnable)
         publishPending = false
+        trackedDefaultNetwork = null
         unregisterDefaultNetworkMonitor()
         rates.reset()
         lastRate = null
@@ -1107,19 +1118,23 @@ class MainActivity : ComponentActivity() {
         if (defaultNetworkCallback != null) return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                refreshSystemProbesAsync()
+                trackedDefaultNetwork = network
+                refreshSystemProbesAsync(targetNetwork = network)
             }
 
             override fun onLost(network: Network) {
-                refreshSystemProbesAsync()
+                if (trackedDefaultNetwork == network) trackedDefaultNetwork = null
+                refreshSystemProbesAsync(lostNetwork = network)
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                refreshSystemProbesAsync(capsHint = networkCapabilities)
+                trackedDefaultNetwork = network
+                refreshSystemProbesAsync(targetNetwork = network, capsHint = networkCapabilities)
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                refreshSystemProbesAsync(propsHint = linkProperties)
+                trackedDefaultNetwork = network
+                refreshSystemProbesAsync(targetNetwork = network, propsHint = linkProperties)
             }
         }
         runCatching {
@@ -1137,26 +1152,119 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshSystemProbesAsync(
+        targetNetwork: Network? = null,
+        lostNetwork: Network? = null,
         capsHint: NetworkCapabilities? = null,
         propsHint: LinkProperties? = null
     ) {
         if (worker.isShutdown) return
+        // 递增单调序号防止线程池乱序回写旧网络状态，并避免将旧网络的 caps/props 混用到新网络。
+        // Monotonic sequence prevents out-of-order worker writes and avoids mixing hints across networks.
+        val seq = systemProbeSeq.incrementAndGet()
         worker.execute {
-            val active = connectivity.activeNetwork
-            val caps = capsHint ?: connectivity.getNetworkCapabilities(active)
-            val props = propsHint ?: connectivity.getLinkProperties(active)
-            val (link, summary, diag) = buildSystemProbeBundle(active, caps, props)
+            val sysActive = connectivity.activeNetwork
+            val resolved: Network? = when {
+                lostNetwork != null -> if (sysActive == null || sysActive == lostNetwork) null else sysActive
+                sysActive != null -> sysActive
+                else -> targetNetwork
+            }
+            val matchesTarget = resolved != null && resolved == targetNetwork
+            val caps = if (matchesTarget && capsHint != null) capsHint else resolved?.let { connectivity.getNetworkCapabilities(it) }
+            val props = if (matchesTarget && propsHint != null) propsHint else resolved?.let { connectivity.getLinkProperties(it) }
+            val (link, summary, diag) = buildSystemProbeBundle(resolved, caps, props)
             handler.post {
-                if (isDestroyed || !foreground) return@post
-                val changed = link != cachedSystemLink || summary != cachedNetworkSummary || diag != cachedDiagnosticText
-                cachedSystemLink = link
-                cachedNetworkSummary = summary
-                cachedDiagnosticText = diag
-                lastSystemProbeAt = SystemClock.elapsedRealtime()
-                if (changed) {
-                    qualityDirty = true
-                    publishUiState(immediate = false)
+                if (isDestroyed || !foreground || seq < lastAppliedSystemProbeSeq) return@post
+                lastAppliedSystemProbeSeq = seq
+                applySystemProbeBundle(link, summary, diag, allowTransition = true)
+            }
+        }
+    }
+
+    private fun applySystemProbeBundle(
+        link: SystemLinkSnapshot,
+        summary: String,
+        diag: String,
+        allowTransition: Boolean
+    ) {
+        val previous = if (hasSystemLinkBaseline) cachedSystemLink else null
+        val transition = if (allowTransition) {
+            NetworkQualityEngine.classifyTransition(previous, link)
+        } else {
+            NetworkTransition.NONE
+        }
+        val changed = !hasSystemLinkBaseline ||
+            link != cachedSystemLink ||
+            summary != cachedNetworkSummary ||
+            diag != cachedDiagnosticText
+        hasSystemLinkBaseline = true
+        cachedSystemLink = link
+        cachedNetworkSummary = summary
+        cachedDiagnosticText = diag
+        lastSystemProbeAt = SystemClock.elapsedRealtime()
+
+        if (transition != NetworkTransition.NONE) {
+            handleNetworkTransition(transition, link)
+        } else if (changed) {
+            qualityDirty = true
+            publishUiState(immediate = false)
+        }
+    }
+
+    private fun handleNetworkTransition(transition: NetworkTransition, link: SystemLinkSnapshot) {
+        handler.removeCallbacks(autoRecheckRunnable)
+        if (transition == NetworkTransition.DISCONNECTED ||
+            transition == NetworkTransition.CONNECTED ||
+            transition == NetworkTransition.SWITCHED
+        ) {
+            // 网络切换或断网时立刻作废旧网络的探针结果与在途请求，并重置复用的 ICMP Socket。
+            // Invalidate stale probe caches/in-flight calls and recreate reusable ICMP sockets on switch.
+            qualityCheckGeneration++
+            qualityCheckBusy = false
+            egressGeneration++
+            privacyRunGeneration++
+            lastDnsInspection = null
+            lastHttpsProbe = null
+            probeResult = if (link.connected) "网络已切换，准备自动检查…" else "设备当前离线"
+            controllerBackoffMs = 0L
+            lossWindow.clear()
+            timedPings.clear()
+            if (lossRunning) {
+                lossProbe?.cancel()
+                lossProbe = null
+                lossGeneration++
+                handler.removeCallbacks(lossTick)
+                if (link.connected) {
+                    lossStatus = "$lossTarget · 网络已切换，重新探测…"
+                    handler.postDelayed(lossTick, 500L)
+                } else {
+                    lossStatus = "$lossTarget · 设备离线，等待网络恢复…"
                 }
+            } else {
+                lossStatus = if (link.connected) "$lossTarget · 网络已切换，等待复测" else "设备当前离线"
+            }
+            linkEvidenceVersion++
+            uiState = uiState.copy(
+                qualityCheckBusy = false,
+                activePrivacyBusy = false,
+                egress = EgressUiState()
+            )
+        }
+
+        qualityDirty = true
+        publishUiState(immediate = true)
+
+        if (link.connected && (
+                transition == NetworkTransition.CONNECTED ||
+                transition == NetworkTransition.SWITCHED ||
+                transition == NetworkTransition.VALIDATED_RECOVERED
+            )
+        ) {
+            // 联网校验已通过时短延迟 600ms 立即复检；刚接入未校验时等待 1.4s 避开路由/DHCP 抖动。
+            // Recheck quickly (600ms) once validated; wait 1.4s on initial unvalidated join for route settle.
+            val delayMs = if (link.validated) 600L else 1_400L
+            handler.postDelayed(autoRecheckRunnable, delayMs)
+            if (controllerEnabled && !capturePaused && !controllerBusy) {
+                fetchConnections()
             }
         }
     }
@@ -1170,21 +1278,20 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun refreshSystemProbes(force: Boolean = false) {
+    private fun refreshSystemProbes(force: Boolean = false, allowTransition: Boolean = foreground) {
         val now = SystemClock.elapsedRealtime()
         // 已注册 DefaultNetworkCallback 推送时无需按秒轮询系统服务，仅在显式强制或超 15 秒兜底刷新。
         // DefaultNetworkCallback pushes link changes; skip redundant main-thread Binder IPC unless forced or stale (>15s).
         val staleWindowMs = if (defaultNetworkCallback != null) 15_000L else 5_000L
         if (!force && now - lastSystemProbeAt < staleWindowMs && cachedDiagnosticText.isNotBlank()) return
-        lastSystemProbeAt = now
+        val seq = systemProbeSeq.incrementAndGet()
+        lastAppliedSystemProbeSeq = seq
         val active = connectivity.activeNetwork
         val caps = connectivity.getNetworkCapabilities(active)
         val props = connectivity.getLinkProperties(active)
         val (link, summary, diag) = buildSystemProbeBundle(active, caps, props)
-        cachedSystemLink = link
-        cachedNetworkSummary = summary
-        cachedDiagnosticText = diag
         cachedUsageAllowed = usageAllowed()
+        applySystemProbeBundle(link, summary, diag, allowTransition = allowTransition)
     }
 
     private fun buildSystemProbeBundle(
@@ -1240,7 +1347,9 @@ class MainActivity : ComponentActivity() {
             mtu = props?.mtu?.takeIf { it > 0 },
             privateDnsActive = props?.isPrivateDnsActive == true,
             privateDnsServer = props?.privateDnsServerName,
-            dnsServers = props?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
+            dnsServers = props?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty(),
+            networkHandle = active.networkHandle,
+            localAddresses = props?.linkAddresses?.mapNotNull { it.address?.hostAddress }?.distinct()?.sorted().orEmpty()
         )
     }
 
@@ -1444,11 +1553,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun runQualityCheck() {
-        if (qualityCheckBusy) return
+    private fun runQualityCheck(force: Boolean = false) {
+        if (qualityCheckBusy && !force) return
+        handler.removeCallbacks(autoRecheckRunnable)
+        refreshSystemProbes(force = true, allowTransition = false)
         val token = ++qualityCheckGeneration
         qualityCheckBusy = true
-        refreshSystemProbes(force = true)
+        if (!cachedSystemLink.connected) {
+            qualityCheckBusy = false
+            uiState = uiState.copy(qualityCheckBusy = false)
+            publishUiState(immediate = true)
+            return
+        }
         val useController = controllerEnabled
         val addr = controller
         val sec = secret
@@ -1514,9 +1630,9 @@ class MainActivity : ComponentActivity() {
                     uiState = uiState.copy(
                         egress = EgressUiState(
                             busy = false,
-                            system = sysRes.getOrNull() ?: uiState.egress.system,
+                            system = sysRes.getOrNull(),
                             systemError = sysRes.exceptionOrNull()?.message,
-                            proxy = proxyRes.getOrNull() ?: uiState.egress.proxy,
+                            proxy = proxyRes.getOrNull(),
                             proxyError = if (useController) proxyRes.exceptionOrNull()?.message else null
                         )
                     )
