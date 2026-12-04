@@ -4,8 +4,10 @@ import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -28,7 +30,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -75,6 +76,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -86,7 +88,6 @@ import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -106,7 +107,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.wiesler.android.ControllerDiscovery
 import io.wiesler.android.DiscoveredController
@@ -205,6 +206,9 @@ fun WieslerAppShell(
             Triple(WieslerTab.SETTINGS, "设置", Icons.Rounded.Settings)
         )
     }
+    val openControllerDialog = remember(actions) { { actions.onSetControllerDialog(true) } }
+    val openExitsDialog = remember(actions) { { actions.onSetExitsDialog(true) } }
+    val openScopeDialog = remember(actions) { { actions.onSetScopeDialog(true) } }
 
     Box(
         modifier = Modifier
@@ -231,14 +235,18 @@ fun WieslerAppShell(
                 LocalTopBarClearance provides statusBarTop,
                 LocalBottomBarClearance provides bottomClearance
             ) {
-                Crossfade(targetState = state.activeTab, label = "MainTabCrossfade") { tab ->
+                Crossfade(
+                    targetState = state.activeTab,
+                    animationSpec = tween(durationMillis = 140),
+                    label = "MainTabCrossfade"
+                ) { tab ->
                     when (tab) {
                         WieslerTab.HOME -> HomeQualityScreen(
                             state = state,
                             onRunQualityCheck = actions.onRunQualityCheck,
                             onToggleContinuousMonitor = actions.onToggleQualityMonitor,
                             onSelectPingTarget = actions.onSelectQualityPingTarget,
-                            onOpenControllerDialog = { actions.onSetControllerDialog(true) },
+                            onOpenControllerDialog = openControllerDialog,
                             onNavigateTab = actions.onSelectTab
                         )
                         WieslerTab.GRAPH -> GraphWorkbenchScreen(
@@ -253,15 +261,15 @@ fun WieslerAppShell(
                             onSourceFilterChange = actions.onSourceFilterChange,
                             onGraphModeChange = actions.onGraphModeChange,
                             onSelectFlow = actions.onSelectFlow,
-                            onOpenControllerDialog = { actions.onSetControllerDialog(true) },
+                            onOpenControllerDialog = openControllerDialog,
                             onRefreshEgress = actions.onRefreshEgress
                         )
                         WieslerTab.MONITOR -> MonitorScreen(
                             state = state,
                             onToggleGlobal = actions.onToggleGlobal,
                             onToggleForward = actions.onToggleForward,
-                            onOpenControllerDialog = { actions.onSetControllerDialog(true) },
-                            onOpenExitsDialog = { actions.onSetExitsDialog(true) },
+                            onOpenControllerDialog = openControllerDialog,
+                            onOpenExitsDialog = openExitsDialog,
                             onJumpOverseasConnections = actions.onJumpOverseasConnections,
                             onStartLoss = actions.onStartLoss,
                             onStopLoss = actions.onStopLoss,
@@ -271,7 +279,7 @@ fun WieslerAppShell(
                             onRequestUsageAccess = actions.onRequestUsageAccess,
                             onRefreshUsage = actions.onRefreshUsage,
                             onRefreshEgress = actions.onRefreshEgress,
-                            onOpenScopeDialog = { actions.onSetScopeDialog(true) }
+                            onOpenScopeDialog = openScopeDialog
                         )
                         WieslerTab.PRIVACY -> PrivacyScreen(
                             state = state,
@@ -296,15 +304,15 @@ fun WieslerAppShell(
                             state = state,
                             onScanControllers = actions.onScanControllers,
                             onConnectDiscovered = actions.onConnectDiscovered,
-                            onOpenManualController = { actions.onSetControllerDialog(true) },
+                            onOpenManualController = openControllerDialog,
                             onDisconnectController = actions.onDisconnectController,
-                            onOpenExitsDialog = { actions.onSetExitsDialog(true) },
+                            onOpenExitsDialog = openExitsDialog,
                             onTogglePulseAnimation = actions.onTogglePulseAnimation,
                             onChangePerformanceMode = actions.onChangePerformanceMode,
                             onToggleExpectProxy = actions.onUpdateExpectProxy,
                             onChangeThemeMode = actions.onChangeThemeMode,
                             onToggleDynamicColor = actions.onToggleDynamicColor,
-                            onOpenScopeDialog = { actions.onSetScopeDialog(true) },
+                            onOpenScopeDialog = openScopeDialog,
                             onCheckUpdate = actions.onCheckUpdate,
                             onToggleIncludePrerelease = actions.onToggleIncludePrerelease,
                             onOpenReleaseUrl = actions.onOpenReleaseUrl
@@ -312,6 +320,14 @@ fun WieslerAppShell(
                     }
                 }
             }
+        }
+
+        if (statusBarTop > 0.dp) {
+            TopStatusBarGradientScrim(
+                statusBarHeight = statusBarTop,
+                backgroundColor = MaterialTheme.colorScheme.background,
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
         }
 
         FloatingGlassNavBar(
@@ -386,6 +402,42 @@ fun WieslerAppShell(
     }
 }
 
+// 顶部状态栏渐变退避遮罩：滚入状态栏区域的内容平滑淡入背景色，避免与系统状态栏图标重叠。
+// Top status bar gradient scrim so scrolled content fades smoothly before colliding with system status bar icons.
+@Composable
+private fun TopStatusBarGradientScrim(
+    statusBarHeight: Dp,
+    backgroundColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val fadeTailHeight = 20.dp
+    val totalHeight = statusBarHeight + fadeTailHeight
+    Spacer(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(totalHeight)
+            .drawWithCache {
+                val totalPx = size.height.coerceAtLeast(1f)
+                val statusPx = statusBarHeight.toPx().coerceIn(0f, totalPx)
+                val statusRatio = (statusPx / totalPx).coerceIn(0f, 1f)
+                val tailFraction = 1f - statusRatio
+                val scrimBrush = Brush.verticalGradient(
+                    colorStops = arrayOf(
+                        0.0f to backgroundColor,
+                        (statusRatio * 0.90f) to backgroundColor.copy(alpha = 0.98f),
+                        statusRatio to backgroundColor.copy(alpha = 0.88f),
+                        (statusRatio + tailFraction * 0.35f) to backgroundColor.copy(alpha = 0.44f),
+                        (statusRatio + tailFraction * 0.68f) to backgroundColor.copy(alpha = 0.12f),
+                        1.0f to backgroundColor.copy(alpha = 0.0f)
+                    )
+                )
+                onDrawBehind {
+                    drawRect(brush = scrimBrush)
+                }
+            }
+    )
+}
+
 @Composable
 private fun FloatingGlassNavBar(
     items: List<Triple<WieslerTab, String, ImageVector>>,
@@ -424,6 +476,8 @@ private fun FloatingGlassNavBar(
     }
     val rimColor = if (isDark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.08f)
     val shadowColor = if (isDark) Color.Black.copy(alpha = 0.58f) else Color.Black.copy(alpha = 0.12f)
+    val inactiveIconColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val activeIconColor = MaterialTheme.colorScheme.primary
 
     val haptics = LocalHapticFeedback.current
     val currentActiveTab by rememberUpdatedState(activeTab)
@@ -437,37 +491,74 @@ private fun FloatingGlassNavBar(
 
     var dockWidthPx by remember { mutableIntStateOf(0) }
     var isScrubbing by remember { mutableStateOf(false) }
-    var scrubIndex by remember { mutableFloatStateOf(activeTab.index.toFloat()) }
+    var hoveredTabIndex by remember { mutableIntStateOf(activeTab.index) }
+    var pendingTabIndex by remember { mutableIntStateOf(activeTab.index) }
+    // 仅在 graphicsLayer 绘制阶段读取此状态，保证底栏滑动与弹簧动画期间 0 次重组。
+    // Read only inside graphicsLayer draw lambdas so scrubbing and spring settling cause zero recompositions.
+    val pillVisualIndex = remember { mutableFloatStateOf(activeTab.index.toFloat()) }
 
-    val settledIndex by animateFloatAsState(
-        targetValue = activeTab.index.toFloat(),
-        animationSpec = spring(
-            dampingRatio = 0.76f,
-            stiffness = Spring.StiffnessMediumLow
-        ),
-        label = "DockPillPosition"
-    )
-    val displayIndex = if (isScrubbing) scrubIndex else settledIndex
-    val pillScaleX by animateFloatAsState(
+    LaunchedEffect(activeTab) {
+        pendingTabIndex = activeTab.index
+    }
+
+    LaunchedEffect(pendingTabIndex, isScrubbing) {
+        if (isScrubbing) return@LaunchedEffect
+        val target = pendingTabIndex.toFloat()
+        if (abs(pillVisualIndex.floatValue - target) < 0.001f) {
+            pillVisualIndex.floatValue = target
+            return@LaunchedEffect
+        }
+        animate(
+            initialValue = pillVisualIndex.floatValue,
+            targetValue = target,
+            animationSpec = spring(
+                dampingRatio = 0.78f,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        ) { value, _ ->
+            pillVisualIndex.floatValue = value
+        }
+    }
+
+    // 快速划过多个图标时不逐个挂载重页面；在某一图标短暂停留或松手时再切页。
+    // Skip transient tabs while scrubbing fast; commit after a brief dwell or immediately on finger release.
+    LaunchedEffect(isScrubbing, hoveredTabIndex) {
+        if (!isScrubbing) return@LaunchedEffect
+        val targetIdx = hoveredTabIndex.coerceIn(0, slotCount - 1)
+        if (targetIdx == currentActiveTab.index) return@LaunchedEffect
+        delay(130L)
+        if (isScrubbing && targetIdx != currentActiveTab.index) {
+            pendingTabIndex = targetIdx
+            currentOnSelectTab(items[targetIdx].first)
+        }
+    }
+
+    val pillScaleXState = animateFloatAsState(
         targetValue = if (isScrubbing) 1.08f else 1.0f,
         animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMedium),
         label = "DockPillScaleX"
     )
-    val pillScaleY by animateFloatAsState(
+    val pillScaleYState = animateFloatAsState(
         targetValue = if (isScrubbing) 1.05f else 1.0f,
         animationSpec = spring(dampingRatio = 0.68f, stiffness = Spring.StiffnessMedium),
         label = "DockPillScaleY"
     )
 
     val pillFill = if (isScrubbing) {
-        MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.26f else 0.20f)
+        activeIconColor.copy(alpha = if (isDark) 0.26f else 0.20f)
     } else {
-        MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.18f else 0.13f)
+        activeIconColor.copy(alpha = if (isDark) 0.18f else 0.13f)
     }
     val pillBorder = if (isScrubbing) {
-        MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.50f else 0.40f)
+        activeIconColor.copy(alpha = if (isDark) 0.50f else 0.40f)
     } else {
-        MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.24f else 0.18f)
+        activeIconColor.copy(alpha = if (isDark) 0.24f else 0.18f)
+    }
+
+    val blurTrackModifier = if (enableBackdropBlur) {
+        Modifier.onGloballyPositioned { dockTopLeft.value = it.positionInRoot() }
+    } else {
+        Modifier
     }
 
     Box(
@@ -477,10 +568,10 @@ private fun FloatingGlassNavBar(
             .shadow(elevation = 14.dp, shape = pillShape, ambientColor = shadowColor, spotColor = shadowColor)
             .clip(pillShape)
             .height(58.dp)
-            .onGloballyPositioned { dockTopLeft.value = it.positionInRoot() }
+            .then(blurTrackModifier)
             .onSizeChanged { dockWidthPx = it.width }
-            // 统一处理点击与底栏内横向滑动聚焦：手指在图标间拖动时胶囊实时跟手并切换页面。
-            // Unified tap + horizontal scrub gesture so the focus pill tracks finger motion across icons.
+            // 统一处理点击与底栏内横向滑动聚焦：胶囊实时 GPU 跟手，松手或短暂停留时切页。
+            // Unified tap + horizontal scrub: GPU-driven pill tracking with dwell/release tab commit.
             .pointerInput(slotCount, horizontalPadPx) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -491,41 +582,56 @@ private fun FloatingGlassNavBar(
 
                     val startX = down.position.x
                     val downSlot = positionToSlot(startX)
-                    var lastIdx = currentActiveTab.index
+                    var lastHovered = currentActiveTab.index
                     var moved = false
+                    var releasedNormally = false
+                    var finalX = startX
 
-                    while (true) {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) {
-                            if (!moved) {
-                                val tapIdx = downSlot.roundToInt().coerceIn(0, slotCount - 1)
-                                if (tapIdx != currentActiveTab.index) {
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            finalX = change.position.x
+                            if (!change.pressed) {
+                                releasedNormally = true
+                                break
+                            }
+                            if (!moved && abs(finalX - startX) > viewConfiguration.touchSlop * 0.45f) {
+                                moved = true
+                                isScrubbing = true
+                                hoveredTabIndex = lastHovered
+                            }
+                            if (moved) {
+                                change.consume()
+                                val slotPos = positionToSlot(finalX)
+                                pillVisualIndex.floatValue = slotPos
+                                val nearest = slotPos.roundToInt().coerceIn(0, slotCount - 1)
+                                if (nearest != lastHovered) {
+                                    lastHovered = nearest
+                                    hoveredTabIndex = nearest
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    currentOnSelectTab(items[tapIdx].first)
                                 }
                             }
-                            isScrubbing = false
-                            break
                         }
-                        val posX = change.position.x
-                        if (!moved && abs(posX - startX) > viewConfiguration.touchSlop * 0.45f) {
-                            moved = true
-                            isScrubbing = true
-                        }
-                        if (moved) {
-                            change.consume()
-                            val slotPos = positionToSlot(posX)
-                            scrubIndex = slotPos
-                            val nearest = slotPos.roundToInt().coerceIn(0, slotCount - 1)
-                            if (nearest != lastIdx) {
-                                lastIdx = nearest
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                currentOnSelectTab(items[nearest].first)
+                    } finally {
+                        if (releasedNormally) {
+                            val targetIdx = if (moved) {
+                                positionToSlot(finalX).roundToInt().coerceIn(0, slotCount - 1)
+                            } else {
+                                downSlot.roundToInt().coerceIn(0, slotCount - 1)
                             }
+                            pendingTabIndex = targetIdx
+                            if (targetIdx != currentActiveTab.index) {
+                                if (!moved) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                currentOnSelectTab(items[targetIdx].first)
+                            }
+                        } else {
+                            pendingTabIndex = currentActiveTab.index
                         }
+                        isScrubbing = false
                     }
-                    isScrubbing = false
                 }
             }
     ) {
@@ -571,15 +677,14 @@ private fun FloatingGlassNavBar(
             val slotWidthPx = innerWidthPx / slotCount
             val pillWidthPx = (slotWidthPx * 0.84f).coerceIn(minPillWidthPx, maxPillWidthPx)
             val pillWidthDp = with(density) { pillWidthPx.toDp() }
-            val pillOffsetX = (horizontalPadPx + (displayIndex + 0.5f) * slotWidthPx - pillWidthPx / 2f).roundToInt()
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
-                    .offset { IntOffset(pillOffsetX, 0) }
                     .size(width = pillWidthDp, height = pillHeightDp)
                     .graphicsLayer {
-                        scaleX = pillScaleX
-                        scaleY = pillScaleY
+                        translationX = horizontalPadPx + (pillVisualIndex.floatValue + 0.5f) * slotWidthPx - pillWidthPx / 2f
+                        scaleX = pillScaleXState.value
+                        scaleY = pillScaleYState.value
                     }
                     .clip(CircleShape)
                     .background(pillFill)
@@ -594,13 +699,6 @@ private fun FloatingGlassNavBar(
             verticalAlignment = Alignment.CenterVertically
         ) {
             items.forEachIndexed { idx, (tab, title, icon) ->
-                val focus = (1f - abs(displayIndex - idx)).coerceIn(0f, 1f)
-                val iconTint = lerp(
-                    MaterialTheme.colorScheme.onSurfaceVariant,
-                    MaterialTheme.colorScheme.primary,
-                    focus
-                )
-                val iconScale = 1f + 0.10f * focus
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -612,15 +710,33 @@ private fun FloatingGlassNavBar(
                         },
                     contentAlignment = Alignment.Center
                 ) {
+                    // 双层同矢量图标在 graphicsLayer 内按焦点权重叠加，消除拖动期间的每帧重组。
+                    // Stacked vector icons animated in graphicsLayer eliminate per-frame recomposition while scrubbing.
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
-                        tint = iconTint,
+                        tint = inactiveIconColor,
                         modifier = Modifier
                             .size(21.dp)
                             .graphicsLayer {
-                                scaleX = iconScale
-                                scaleY = iconScale
+                                val focus = (1f - abs(pillVisualIndex.floatValue - idx)).coerceIn(0f, 1f)
+                                val scale = 1f + 0.10f * focus
+                                scaleX = scale
+                                scaleY = scale
+                            }
+                    )
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = activeIconColor,
+                        modifier = Modifier
+                            .size(21.dp)
+                            .graphicsLayer {
+                                val focus = (1f - abs(pillVisualIndex.floatValue - idx)).coerceIn(0f, 1f)
+                                val scale = 1f + 0.10f * focus
+                                scaleX = scale
+                                scaleY = scale
+                                alpha = focus
                             }
                     )
                 }
