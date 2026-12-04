@@ -621,7 +621,7 @@ class MainActivity : ComponentActivity() {
             packageManager.getPackageInfo(packageName, 0)
         }
         info.versionName
-    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.1.1"
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.2.0"
 
     private fun checkForUpdates() {
         if (uiState.update.busy) return
@@ -1895,7 +1895,7 @@ class MainActivity : ComponentActivity() {
         val sysIp = uiState.egress.system?.let { "${it.ip}（${it.location?.summary() ?: "位置未知"}）" } ?: "未探测"
         val proxyIp = uiState.egress.proxy?.let { "${it.ip}（${it.location?.summary() ?: "位置未知"}）" } ?: "未探测"
         val rfSummary = evaluateRfSnapshot(force = true).toSummaryText()
-        val report = "Wiesler Android 0.1.1\n${Date()}\n$cachedDiagnosticText\n系统公网出口：$sysIp\n代理公网出口：$proxyIp\nICMP 目标：$lossTarget\n${lossWindow.text()}\n$lossStatus\nHTTPS：$probeResult\n系统接口累计 RX=${formatBytes(lastRx.toDouble())} TX=${formatBytes(lastTx.toDouble())}\nVPN 下系统接口可能重复计量。\n\n$rfSummary\n\n最近请求日志\n${requestLogs.joinToString("\n") { it.text() }}"
+        val report = "Wiesler Android ${appVersionName()}\n${Date()}\n$cachedDiagnosticText\n系统公网出口：$sysIp\n代理公网出口：$proxyIp\nICMP 目标：$lossTarget\n${lossWindow.text()}\n$lossStatus\nHTTPS：$probeResult\n系统接口累计 RX=${formatBytes(lastRx.toDouble())} TX=${formatBytes(lastTx.toDouble())}\nVPN 下系统接口可能重复计量。\n\n$rfSummary\n\n最近请求日志\n${requestLogs.joinToString("\n") { it.text() }}"
         startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_TEXT, report)

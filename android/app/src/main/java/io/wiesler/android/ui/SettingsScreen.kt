@@ -229,7 +229,7 @@ private fun SettingsRootMenu(
                 SettingsCategoryRow(
                     icon = Icons.Rounded.Info,
                     title = SettingsSection.ABOUT.title,
-                    value = if (hasUpdate) "有新版本" else "0.1.1",
+                    value = if (hasUpdate) "有新版本" else "0.2.0",
                     valueColor = if (hasUpdate) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     onClick = { onSelectSection(SettingsSection.ABOUT) }
                 )
@@ -645,7 +645,7 @@ private fun AboutSettingsPage(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "v0.1.1",
+                        text = "v0.2.0",
                         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
