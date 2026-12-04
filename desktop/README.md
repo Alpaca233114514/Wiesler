@@ -64,3 +64,10 @@ cargo build --manifest-path desktop/Cargo.toml --locked --offline --target-dir "
 ## 隐私检查
 
 工作台新增 DNS 端口线索、显式代理预期对比、上传阈值检查和当前 WebView 环境自检，支持逐条证据与 JSON 报告。实现范围、误报边界和 Windows 发行者签名见[隐私检查说明](../docs/privacy-inspector.md)。
+
+## 服务器网络流动监控
+
+左侧导航栏「服务器流量」视图支持在不向仓库引入新第三方 Cargo 依赖的前提下，持续观测远端 Linux 服务器的网络吞吐与连接流向，提供两种只读采集方式：
+
+1. **SSH 持久流（默认推荐 · 零部署）**：复用本机 OpenSSH 客户端（Windows 自带 `ssh.exe`）建立**单条长连接**（而非每次轮询重复握手），在远端按 1–5 秒间隔只读读取 `/proc/uptime`、`/proc/net/dev`、`/proc/net/snmp` 与 `ss -tinp state established`（远端无 `ss` 时自动降级 `/proc/net/tcp` + `/proc/net/tcp6`）。采用服务器单调时间差分计算网卡实时上下行速率、包率、丢包/错包增量，以及每条 TCP 连接的实时上下行流速、RTT、重传与入/出站转发四段质量评分（同步纳入首页 5 维加权总分与瓶颈归因）。支持自动发现 `~/.ssh/config`、本机私钥文件名、`known_hosts` 与活跃 SSH 会话、粘贴完整 `ssh` 命令自动填表，以及 **带盐加密环境变量私钥（默认 `WIESLER_SSH_KEY_ENC`）**：通过 32 字节系统 CSPRNG 随机盐 + Windows DPAPI（`CryptProtectData` + `OptionalEntropy`，绑定当前 Windows 用户）生成 `wiesler-dpapi-v1:<salt>:<cipher>` 密文，显式拒绝环境变量中的明文私钥；认证时仅在 `%LOCALAPPDATA%\Wiesler\run\` 以当前用户 SID 零继承 DACL 短暂落地，收到首帧或退出时立即覆零销毁。强制 `BatchMode=yes` 并保留 `StrictHostKeyChecking=accept-new` / `strict` 及可选 `HostKeyAlias` 主机指纹校验，窗口关闭时自动终止子进程。
+2. **Prometheus `node_exporter` `/metrics` 只读拉取**：面向禁开 SSH 壳层或已有监控栈的生产节点，支持直连或经本地 SSH 端口转发（如 `http://127.0.0.1:9100/metrics`）只读拉取标准 Prometheus 文本指标，通过系统 `curl` 执行并保留 TLS 校验、禁止 URL 内嵌凭据。页面明确标注该模式仅覆盖网卡与协议栈级指标，不提供逐连接明细。

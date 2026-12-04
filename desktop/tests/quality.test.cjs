@@ -119,3 +119,104 @@ test('jitter, proxy dimension, performance profiles, and sliding history buffer 
   assert.equal(Q.resolvePerformanceMode('high').activeTickMs, 500);
   assert.equal(Q.resolvePerformanceMode('unknown').code, 'balanced');
 });
+
+test('ssh relay integrates as 5th weighted dimension with normalized breakdown and cap analysis', () => {
+  const res = Q.evaluate({
+    nowMs: 6000,
+    link: { connected: true, validated: true, transportLabel: 'Wi-Fi' },
+    pingSent: 10,
+    pingReceived: 10,
+    lossPercent: 0,
+    averageRttMs: 24,
+    recentPings: [
+      { outcome: 'reply', rtt_ms: 23 },
+      { outcome: 'reply', rtt_ms: 25 }
+    ],
+    dnsInspection: { resolvers: [{ server: '1.1.1.1' }], queries: [{ elapsedMs: 18, addresses: ['1.1.1.1'] }] },
+    httpsProbe: { ok: true, status_code: 204, latency_ms: 120 },
+    systemEgress: { ip: '203.0.113.1' },
+    proxyEgress: { ip: '3.107.70.164', location: { country: 'Australia', city: 'Sydney' } },
+    controllerEnabled: true,
+    controllerHealthy: true,
+    activeFlowCount: 18,
+    proxyFlowCount: 10,
+    remoteFlow: {
+      running: true,
+      status: 'live',
+      hostname: 'aws-syd',
+      sample_count: 3,
+      relay_quality: {
+        score: 62,
+        grade: 'B',
+        tone: 'warn',
+        bottleneck: 'CLIENT_TO_SERVER_CONGESTION',
+        headline: '客户端→服务器入站转发段拥塞，服务器出站正常',
+        detail: '入站中位 RTT 310.0ms，出站仅 1.5ms',
+        suggestion: '优先尝试切换中转线路',
+        inbound: { active_flows: 60, median_rtt_ms: 310, score: 54 },
+        outbound: { active_flows: 55, median_rtt_ms: 1.5, score: 98 },
+        tcp_retrans_ratio_pct: 2.4
+      }
+    }
+  });
+
+  assert.equal(res.measuredDimensions, 5);
+  assert.equal(res.totalApplicableDimensions, 5);
+  const wa = res.weightedAnalysis;
+  assert.ok(wa);
+  const effSum = wa.breakdown.reduce((sum, item) => sum + item.effectiveWeight, 0);
+  assert.ok(Math.abs(effSum - 1.0) < 0.01);
+  const contribSum = wa.breakdown.reduce((sum, item) => sum + item.contribution, 0);
+  assert.ok(Math.abs(contribSum - wa.rawWeightedScore) < 0.4);
+  assert.equal(wa.dominantDrag.id, 'ssh_relay');
+  assert.equal(wa.pathAttribution.scope, 'ssh_relay');
+  assert.match(wa.pathAttribution.title, /入站转发段拥塞/);
+
+  // Severe SSH relay fault triggers hard bottleneck cap <= 52
+  const degraded = Q.evaluate({
+    nowMs: 7000,
+    link: { connected: true, validated: true, transportLabel: 'Wi-Fi' },
+    pingSent: 10,
+    pingReceived: 10,
+    lossPercent: 0,
+    averageRttMs: 20,
+    httpsProbe: { ok: true, status_code: 204, latency_ms: 90 },
+    remoteFlow: {
+      running: false,
+      status: 'error',
+      sample_count: 0,
+      error: 'SSH 密钥认证失败'
+    }
+  });
+  assert.ok(degraded.overallScore <= 52);
+  assert.ok(degraded.weightedAnalysis.appliedCaps.some(c => c.code === 'SSH_RELAY_SEVERE'));
+});
+
+test('system network wifi snapshot scores access dimension without manual RF monitoring', () => {
+  const result = Q.evaluate({
+    nowMs: 6000,
+    link: {
+      connected: true,
+      validated: true,
+      transportLabel: 'Wi-Fi',
+      isWifi: true,
+      isVpn: true,
+      wifi: {
+        available: true,
+        ssid: 'Office-5G',
+        rssi_dbm: -56,
+        signal_percent: 88,
+        channel: 36,
+        rx_mbps: 866,
+        bottleneck: false
+      }
+    }
+  });
+  const access = result.dimensions.find(d => d.id === 'access_signal');
+  assert.equal(access.available, true);
+  assert.ok(access.score >= 90);
+  assert.match(access.primaryMetric, /-56 dBm/);
+  assert.match(access.detail, /Office-5G/);
+  assert.match(access.detail, /VPN/);
+  assert.match(result.summary, /Wi-Fi -56dBm/);
+});

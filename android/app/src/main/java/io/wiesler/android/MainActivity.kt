@@ -30,6 +30,7 @@ import io.wiesler.android.ui.BannerTone
 import io.wiesler.android.ui.EgressUiState
 import io.wiesler.android.ui.PacketLossUiState
 import io.wiesler.android.ui.TopBannerMessage
+import io.wiesler.android.ui.UpdateUiState
 import io.wiesler.android.ui.WieslerActions
 import io.wiesler.android.ui.WieslerAppShell
 import io.wiesler.android.ui.WieslerExpressiveTheme
@@ -72,11 +73,20 @@ class MainActivity : ComponentActivity() {
     private var cellularLostAtMs: Long? = null
     private var lastSevereRfBannerAtMs = 0L
     private var cachedSystemLink = SystemLinkSnapshot()
+    private var hasSystemLinkBaseline = false
+    private val systemProbeSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private var lastAppliedSystemProbeSeq = 0L
+    @Volatile private var trackedDefaultNetwork: Network? = null
     private var lastDnsInspection: ActiveDnsInspection? = null
     private var lastHttpsProbe: HttpsProbeSnapshot? = null
     private var qualityCheckBusy = false
     private var qualityCheckGeneration = 0
     private var hasAutoCheckedQuality = false
+    private val autoRecheckRunnable = Runnable {
+        if (isDestroyed || !foreground || !cachedSystemLink.connected) return@Runnable
+        hasAutoCheckedQuality = true
+        runQualityCheck(force = true)
+    }
 
     private var foreground = false
     private var paused = false
@@ -112,6 +122,7 @@ class MainActivity : ComponentActivity() {
     private var probeResult = "按需检查 HTTPS 连通性"
     private var egressGeneration = 0
     private var privacyRunGeneration = 0
+    private var updateGeneration = 0
     private var lastPersistedAt = 0L
     private var historyDirty = false
     private var lastSystemProbeAt = 0L
@@ -331,7 +342,9 @@ class MainActivity : ComponentActivity() {
         controllerGeneration++
         handler.removeCallbacks(tick)
         handler.removeCallbacks(publishRunnable)
+        handler.removeCallbacks(autoRecheckRunnable)
         publishPending = false
+        trackedDefaultNetwork = null
         unregisterDefaultNetworkMonitor()
         rates.reset()
         lastRate = null
@@ -357,23 +370,42 @@ class MainActivity : ComponentActivity() {
 
     private fun buildActions(): WieslerActions = WieslerActions(
         onSelectTab = { tab ->
-            uiState = uiState.copy(activeTab = tab)
-            if (tab == WieslerTab.HOME) {
-                qualityDirty = true
-                refreshSystemProbes(force = false)
-                if (!hasAutoCheckedQuality) {
-                    hasAutoCheckedQuality = true
-                    runQualityCheck()
+            if (tab != uiState.activeTab) {
+                // 切页仅轻量记录 tab 索引，避免每次切页全量 JSON 编码历史曲线并阻塞切换动画首帧。
+                // Persist only the tab index and commit derived tab state in one shot so switching stays jank-free.
+                getPreferences(0).edit().putInt("ui_tab", tab.index).apply()
+                handler.removeCallbacks(publishRunnable)
+                publishPending = false
+                publishUiStateNow(targetTab = tab, allowMainThreadProbe = false)
+                if (tab == WieslerTab.HOME) {
+                    refreshSystemProbesAsync()
+                    if (!hasAutoCheckedQuality) {
+                        hasAutoCheckedQuality = true
+                        runQualityCheck()
+                    }
+                }
+                if (tab == WieslerTab.MONITOR && uiState.appUsage.isEmpty() && !usageBusy) {
+                    if (cachedUsageAllowed) {
+                        loadUsage()
+                    } else if (!worker.isShutdown) {
+                        worker.execute {
+                            val allowed = usageAllowed()
+                            handler.post {
+                                if (isDestroyed) return@post
+                                cachedUsageAllowed = allowed
+                                if (allowed && uiState.activeTab == WieslerTab.MONITOR && uiState.appUsage.isEmpty()) {
+                                    loadUsage()
+                                }
+                            }
+                        }
+                    }
+                }
+                if (tab == WieslerTab.PRIVACY) refreshSystemProbesAsync()
+                if (foreground) {
+                    handler.removeCallbacks(tick)
+                    handler.postDelayed(tick, 180L)
                 }
             }
-            if (tab == WieslerTab.MONITOR && usageAllowed() && uiState.appUsage.isEmpty()) loadUsage()
-            if (tab == WieslerTab.PRIVACY) refreshSystemNetwork()
-            if (foreground) {
-                handler.removeCallbacks(tick)
-                handler.post(tick)
-            }
-            persistState()
-            publishUiState(immediate = true)
         },
         onRunQualityCheck = { runQualityCheck() },
         onToggleQualityMonitor = { enabled -> toggleQualityContinuousMonitor(enabled) },
@@ -451,8 +483,10 @@ class MainActivity : ComponentActivity() {
         },
         onJumpOverseasConnections = {
             studio.sourceFilter = StudioSourceFilter.OVERSEAS
-            uiState = uiState.copy(activeTab = WieslerTab.GRAPH)
-            publishUiState()
+            getPreferences(0).edit().putInt("ui_tab", WieslerTab.GRAPH.index).apply()
+            handler.removeCallbacks(publishRunnable)
+            publishPending = false
+            publishUiStateNow(targetTab = WieslerTab.GRAPH, allowMainThreadProbe = false)
         },
         onStartLoss = { target ->
             lossTarget = target
@@ -549,6 +583,11 @@ class MainActivity : ComponentActivity() {
         onSetControllerDialog = { open -> uiState = uiState.copy(showControllerDialog = open) },
         onSetExitsDialog = { open -> uiState = uiState.copy(showExitsDialog = open) },
         onSetScopeDialog = { open -> uiState = uiState.copy(showScopeDialog = open) },
+        onCheckUpdate = { checkForUpdates() },
+        onToggleIncludePrerelease = { include ->
+            uiState = uiState.copy(update = uiState.update.copy(includePrerelease = include))
+        },
+        onOpenReleaseUrl = { url -> openReleaseUrl(url) },
         onDismissBanner = { id -> dismissTopBanner(id) }
     )
 
@@ -571,6 +610,74 @@ class MainActivity : ComponentActivity() {
     private fun dismissTopBanner(id: Long) {
         if (uiState.topBanner?.id == id) {
             uiState = uiState.copy(topBanner = null)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun appVersionName(): String = runCatching {
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0))
+        } else {
+            packageManager.getPackageInfo(packageName, 0)
+        }
+        info.versionName
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "0.2.0"
+
+    private fun checkForUpdates() {
+        if (uiState.update.busy) return
+        val token = ++updateGeneration
+        val includePrerelease = uiState.update.includePrerelease
+        val currentVersion = appVersionName()
+        val activeController = if (controllerEnabled) controller else null
+        val activeSecret = if (controllerEnabled) secret else ""
+        uiState = uiState.copy(
+            update = uiState.update.copy(busy = true, error = null)
+        )
+        worker.execute {
+            val proxyPort = activeController?.let { addr ->
+                EgressProbe.fetchMihomoProxyPort(addr, activeSecret).getOrNull()
+            }
+            val result = UpdateChecker.check(
+                currentVersion = currentVersion,
+                proxyPort = proxyPort,
+                includePrerelease = includePrerelease
+            )
+            handler.post {
+                if (isDestroyed || token != updateGeneration) return@post
+                result.fold(
+                    onSuccess = { info ->
+                        uiState = uiState.copy(
+                            update = UpdateUiState(
+                                busy = false,
+                                includePrerelease = includePrerelease,
+                                result = info,
+                                error = null
+                            )
+                        )
+                    },
+                    onFailure = { err ->
+                        uiState = uiState.copy(
+                            update = uiState.update.copy(
+                                busy = false,
+                                error = err.message ?: "检查更新失败"
+                            )
+                        )
+                    }
+                )
+            }
+        }
+    }
+
+    private fun openReleaseUrl(rawUrl: String) {
+        val safeUrl = UpdateChecker.validateReleaseUrl(rawUrl)
+        if (safeUrl == null) {
+            showTopBanner("链接被安全策略拦截", "仅允许打开 Wiesler 官方 GitHub 发布页", BannerTone.WARNING)
+            return
+        }
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)))
+        }.onFailure {
+            showTopBanner("无法打开浏览器", "请手动前往 GitHub Releases 页面查看", BannerTone.ERROR)
         }
     }
 
@@ -1107,19 +1214,23 @@ class MainActivity : ComponentActivity() {
         if (defaultNetworkCallback != null) return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                refreshSystemProbesAsync()
+                trackedDefaultNetwork = network
+                refreshSystemProbesAsync(targetNetwork = network)
             }
 
             override fun onLost(network: Network) {
-                refreshSystemProbesAsync()
+                if (trackedDefaultNetwork == network) trackedDefaultNetwork = null
+                refreshSystemProbesAsync(lostNetwork = network)
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                refreshSystemProbesAsync(capsHint = networkCapabilities)
+                trackedDefaultNetwork = network
+                refreshSystemProbesAsync(targetNetwork = network, capsHint = networkCapabilities)
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                refreshSystemProbesAsync(propsHint = linkProperties)
+                trackedDefaultNetwork = network
+                refreshSystemProbesAsync(targetNetwork = network, propsHint = linkProperties)
             }
         }
         runCatching {
@@ -1137,26 +1248,119 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshSystemProbesAsync(
+        targetNetwork: Network? = null,
+        lostNetwork: Network? = null,
         capsHint: NetworkCapabilities? = null,
         propsHint: LinkProperties? = null
     ) {
         if (worker.isShutdown) return
+        // 递增单调序号防止线程池乱序回写旧网络状态，并避免将旧网络的 caps/props 混用到新网络。
+        // Monotonic sequence prevents out-of-order worker writes and avoids mixing hints across networks.
+        val seq = systemProbeSeq.incrementAndGet()
         worker.execute {
-            val active = connectivity.activeNetwork
-            val caps = capsHint ?: connectivity.getNetworkCapabilities(active)
-            val props = propsHint ?: connectivity.getLinkProperties(active)
-            val (link, summary, diag) = buildSystemProbeBundle(active, caps, props)
+            val sysActive = connectivity.activeNetwork
+            val resolved: Network? = when {
+                lostNetwork != null -> if (sysActive == null || sysActive == lostNetwork) null else sysActive
+                sysActive != null -> sysActive
+                else -> targetNetwork
+            }
+            val matchesTarget = resolved != null && resolved == targetNetwork
+            val caps = if (matchesTarget && capsHint != null) capsHint else resolved?.let { connectivity.getNetworkCapabilities(it) }
+            val props = if (matchesTarget && propsHint != null) propsHint else resolved?.let { connectivity.getLinkProperties(it) }
+            val (link, summary, diag) = buildSystemProbeBundle(resolved, caps, props)
             handler.post {
-                if (isDestroyed || !foreground) return@post
-                val changed = link != cachedSystemLink || summary != cachedNetworkSummary || diag != cachedDiagnosticText
-                cachedSystemLink = link
-                cachedNetworkSummary = summary
-                cachedDiagnosticText = diag
-                lastSystemProbeAt = SystemClock.elapsedRealtime()
-                if (changed) {
-                    qualityDirty = true
-                    publishUiState(immediate = false)
+                if (isDestroyed || !foreground || seq < lastAppliedSystemProbeSeq) return@post
+                lastAppliedSystemProbeSeq = seq
+                applySystemProbeBundle(link, summary, diag, allowTransition = true)
+            }
+        }
+    }
+
+    private fun applySystemProbeBundle(
+        link: SystemLinkSnapshot,
+        summary: String,
+        diag: String,
+        allowTransition: Boolean
+    ) {
+        val previous = if (hasSystemLinkBaseline) cachedSystemLink else null
+        val transition = if (allowTransition) {
+            NetworkQualityEngine.classifyTransition(previous, link)
+        } else {
+            NetworkTransition.NONE
+        }
+        val changed = !hasSystemLinkBaseline ||
+            link != cachedSystemLink ||
+            summary != cachedNetworkSummary ||
+            diag != cachedDiagnosticText
+        hasSystemLinkBaseline = true
+        cachedSystemLink = link
+        cachedNetworkSummary = summary
+        cachedDiagnosticText = diag
+        lastSystemProbeAt = SystemClock.elapsedRealtime()
+
+        if (transition != NetworkTransition.NONE) {
+            handleNetworkTransition(transition, link)
+        } else if (changed) {
+            qualityDirty = true
+            publishUiState(immediate = false)
+        }
+    }
+
+    private fun handleNetworkTransition(transition: NetworkTransition, link: SystemLinkSnapshot) {
+        handler.removeCallbacks(autoRecheckRunnable)
+        if (transition == NetworkTransition.DISCONNECTED ||
+            transition == NetworkTransition.CONNECTED ||
+            transition == NetworkTransition.SWITCHED
+        ) {
+            // 网络切换或断网时立刻作废旧网络的探针结果与在途请求，并重置复用的 ICMP Socket。
+            // Invalidate stale probe caches/in-flight calls and recreate reusable ICMP sockets on switch.
+            qualityCheckGeneration++
+            qualityCheckBusy = false
+            egressGeneration++
+            privacyRunGeneration++
+            lastDnsInspection = null
+            lastHttpsProbe = null
+            probeResult = if (link.connected) "网络已切换，准备自动检查…" else "设备当前离线"
+            controllerBackoffMs = 0L
+            lossWindow.clear()
+            timedPings.clear()
+            if (lossRunning) {
+                lossProbe?.cancel()
+                lossProbe = null
+                lossGeneration++
+                handler.removeCallbacks(lossTick)
+                if (link.connected) {
+                    lossStatus = "$lossTarget · 网络已切换，重新探测…"
+                    handler.postDelayed(lossTick, 500L)
+                } else {
+                    lossStatus = "$lossTarget · 设备离线，等待网络恢复…"
                 }
+            } else {
+                lossStatus = if (link.connected) "$lossTarget · 网络已切换，等待复测" else "设备当前离线"
+            }
+            linkEvidenceVersion++
+            uiState = uiState.copy(
+                qualityCheckBusy = false,
+                activePrivacyBusy = false,
+                egress = EgressUiState()
+            )
+        }
+
+        qualityDirty = true
+        publishUiState(immediate = true)
+
+        if (link.connected && (
+                transition == NetworkTransition.CONNECTED ||
+                transition == NetworkTransition.SWITCHED ||
+                transition == NetworkTransition.VALIDATED_RECOVERED
+            )
+        ) {
+            // 联网校验已通过时短延迟 600ms 立即复检；刚接入未校验时等待 1.4s 避开路由/DHCP 抖动。
+            // Recheck quickly (600ms) once validated; wait 1.4s on initial unvalidated join for route settle.
+            val delayMs = if (link.validated) 600L else 1_400L
+            handler.postDelayed(autoRecheckRunnable, delayMs)
+            if (controllerEnabled && !capturePaused && !controllerBusy) {
+                fetchConnections()
             }
         }
     }
@@ -1170,21 +1374,20 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun refreshSystemProbes(force: Boolean = false) {
+    private fun refreshSystemProbes(force: Boolean = false, allowTransition: Boolean = foreground) {
         val now = SystemClock.elapsedRealtime()
         // 已注册 DefaultNetworkCallback 推送时无需按秒轮询系统服务，仅在显式强制或超 15 秒兜底刷新。
         // DefaultNetworkCallback pushes link changes; skip redundant main-thread Binder IPC unless forced or stale (>15s).
         val staleWindowMs = if (defaultNetworkCallback != null) 15_000L else 5_000L
         if (!force && now - lastSystemProbeAt < staleWindowMs && cachedDiagnosticText.isNotBlank()) return
-        lastSystemProbeAt = now
+        val seq = systemProbeSeq.incrementAndGet()
+        lastAppliedSystemProbeSeq = seq
         val active = connectivity.activeNetwork
         val caps = connectivity.getNetworkCapabilities(active)
         val props = connectivity.getLinkProperties(active)
         val (link, summary, diag) = buildSystemProbeBundle(active, caps, props)
-        cachedSystemLink = link
-        cachedNetworkSummary = summary
-        cachedDiagnosticText = diag
         cachedUsageAllowed = usageAllowed()
+        applySystemProbeBundle(link, summary, diag, allowTransition = allowTransition)
     }
 
     private fun buildSystemProbeBundle(
@@ -1240,7 +1443,9 @@ class MainActivity : ComponentActivity() {
             mtu = props?.mtu?.takeIf { it > 0 },
             privateDnsActive = props?.isPrivateDnsActive == true,
             privateDnsServer = props?.privateDnsServerName,
-            dnsServers = props?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
+            dnsServers = props?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty(),
+            networkHandle = active.networkHandle,
+            localAddresses = props?.linkAddresses?.mapNotNull { it.address?.hostAddress }?.distinct()?.sorted().orEmpty()
         )
     }
 
@@ -1444,11 +1649,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun runQualityCheck() {
-        if (qualityCheckBusy) return
+    private fun runQualityCheck(force: Boolean = false) {
+        if (qualityCheckBusy && !force) return
+        handler.removeCallbacks(autoRecheckRunnable)
+        refreshSystemProbes(force = true, allowTransition = false)
         val token = ++qualityCheckGeneration
         qualityCheckBusy = true
-        refreshSystemProbes(force = true)
+        if (!cachedSystemLink.connected) {
+            qualityCheckBusy = false
+            uiState = uiState.copy(qualityCheckBusy = false)
+            publishUiState(immediate = true)
+            return
+        }
         val useController = controllerEnabled
         val addr = controller
         val sec = secret
@@ -1514,9 +1726,9 @@ class MainActivity : ComponentActivity() {
                     uiState = uiState.copy(
                         egress = EgressUiState(
                             busy = false,
-                            system = sysRes.getOrNull() ?: uiState.egress.system,
+                            system = sysRes.getOrNull(),
                             systemError = sysRes.exceptionOrNull()?.message,
-                            proxy = proxyRes.getOrNull() ?: uiState.egress.proxy,
+                            proxy = proxyRes.getOrNull(),
                             proxyError = if (useController) proxyRes.exceptionOrNull()?.message else null
                         )
                     )
@@ -1683,7 +1895,7 @@ class MainActivity : ComponentActivity() {
         val sysIp = uiState.egress.system?.let { "${it.ip}（${it.location?.summary() ?: "位置未知"}）" } ?: "未探测"
         val proxyIp = uiState.egress.proxy?.let { "${it.ip}（${it.location?.summary() ?: "位置未知"}）" } ?: "未探测"
         val rfSummary = evaluateRfSnapshot(force = true).toSummaryText()
-        val report = "Wiesler Android 0.1.1\n${Date()}\n$cachedDiagnosticText\n系统公网出口：$sysIp\n代理公网出口：$proxyIp\nICMP 目标：$lossTarget\n${lossWindow.text()}\n$lossStatus\nHTTPS：$probeResult\n系统接口累计 RX=${formatBytes(lastRx.toDouble())} TX=${formatBytes(lastTx.toDouble())}\nVPN 下系统接口可能重复计量。\n\n$rfSummary\n\n最近请求日志\n${requestLogs.joinToString("\n") { it.text() }}"
+        val report = "Wiesler Android ${appVersionName()}\n${Date()}\n$cachedDiagnosticText\n系统公网出口：$sysIp\n代理公网出口：$proxyIp\nICMP 目标：$lossTarget\n${lossWindow.text()}\n$lossStatus\nHTTPS：$probeResult\n系统接口累计 RX=${formatBytes(lastRx.toDouble())} TX=${formatBytes(lastTx.toDouble())}\nVPN 下系统接口可能重复计量。\n\n$rfSummary\n\n最近请求日志\n${requestLogs.joinToString("\n") { it.text() }}"
         startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_TEXT, report)
@@ -1705,9 +1917,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun publishUiStateNow() {
-        refreshSystemProbes(force = false)
-        val tab = uiState.activeTab
+    private fun publishUiStateNow(
+        targetTab: WieslerTab = uiState.activeTab,
+        allowMainThreadProbe: Boolean = true
+    ) {
+        if (allowMainThreadProbe) {
+            refreshSystemProbes(force = false)
+        }
+        val tab = targetTab
         val currentFrame = studio.current
         // 仅在隐私页按需重新分析连接，避免非隐私页重复扫描。
         // Recompute privacy analysis lazily when viewing the Privacy tab or when frame/policy changes.
@@ -1804,6 +2021,7 @@ class MainActivity : ComponentActivity() {
             uiState.qualitySnapshot
         }
         uiState = uiState.copy(
+            activeTab = tab,
             preferences = uiPrefs,
             systemLink = cachedSystemLink,
             lastDnsInspection = lastDnsInspection,

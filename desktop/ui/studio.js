@@ -16,6 +16,7 @@
   let systemCurrent = null, systemError = null, systemBusy = false, systemTimer, controllerFrame = null;
   let egressGeneration = 0, replayFrames = null, animationEnabled = true, userPulsePreference = true;
   let discovering = false, scanPromise = null, discoveryMessage = '';
+  let updateBusy = false, updateGeneration = 0, latestReleaseUrl = '';
   let perfMode = Q?.resolvePerformanceMode?.(readStorage('wiesler.performanceMode')) || {
     code: 'balanced', label: '均衡模式', summary: '1s 活跃采样 · RF 异常自动提速 · 兼顾响应与占用（推荐）',
     activeTickMs: 1000, systemTickMs: 3000, icmpIntervalMs: 1000, rfSteadyPollMs: 6000, rfEscalatedPollMs: 3000, allowPulseAnimation: true
@@ -24,6 +25,11 @@
   let settingsTab = 'controller';
   const qualityHistory = Q?.createHistoryBuffer ? Q.createHistoryBuffer(60) : null;
   const homeState = {
+    systemNetwork: null,
+    networkFingerprint: '',
+    networkEventReady: false,
+    networkPollTimer: null,
+    autoRecheckTimer: null,
     httpsProbe: null,
     dnsInspection: null,
     systemEgress: null,
@@ -66,15 +72,31 @@
   function currentQualityInput() {
     const loss = window.MonitorTools?.getLossStats?.() || { running: false, target: '1.1.1.1', sent: 0, received: 0, lossPercent: null, avgRttMs: null, samples: [] };
     const rfReport = window.MonitorTools?.getRfReport?.() || null;
-    const online = typeof window.navigator?.onLine === 'boolean' ? window.navigator.onLine : true;
-    const validated = homeState.httpsProbe
-      ? Boolean(homeState.httpsProbe.ok)
-      : (homeState.systemEgress ? true : (homeState.systemEgressError && !online ? false : undefined));
-    const transportLabel = rfReport?.wifi?.available ? 'Wi-Fi' : '本机网络';
+    const net = homeState.systemNetwork;
+    const online = net != null
+      ? Boolean(net.connected)
+      : (typeof window.navigator?.onLine === 'boolean' ? window.navigator.onLine : true);
+    const validated = !online
+      ? false
+      : homeState.httpsProbe
+        ? Boolean(homeState.httpsProbe.ok)
+        : (homeState.systemEgress ? true : (homeState.systemEgressError ? false : undefined));
+    const transportLabel = net?.transport_label || (rfReport?.wifi?.available ? 'Wi-Fi' : '本机网络');
     const flows = current?.flows || [];
     return {
       nowMs: Date.now(),
-      link: { connected: online, validated, transportLabel },
+      link: {
+        connected: online,
+        validated,
+        transportLabel,
+        isWifi: Boolean(net?.is_wifi || rfReport?.wifi?.available),
+        isEthernet: Boolean(net?.is_ethernet),
+        isVpn: Boolean(net?.is_vpn),
+        interfaceName: net?.interface_name || null,
+        dnsServers: Array.isArray(net?.dns_servers) ? net.dns_servers : [],
+        linkSpeedMbps: net?.link_speed_mbps ?? null,
+        wifi: net?.wifi || null
+      },
       pingTarget: loss.target,
       pingRunning: loss.running,
       recentPings: loss.samples,
@@ -89,6 +111,7 @@
       proxyEgress: homeState.proxyEgress,
       proxyEgressError: homeState.proxyEgressError,
       rfReport,
+      remoteFlow: window.RemoteFlowUI?.getSnapshot?.() || null,
       controllerEnabled: Boolean(activeController),
       controllerHealthy: Boolean(activeController && controllerFrame && !controllerFrame.error),
       activeFlowCount: current ? flows.length : null,
@@ -125,7 +148,13 @@
     $('home-rate-tx').textContent = `↑ ${valid && current.tx != null ? `${M.bytes(current.tx)}/s` : '—'}`;
     const linkPill = $('home-link-status');
     if (linkPill) {
-      const linkText = !input.link.connected ? '离线' : input.link.validated === false ? '未校验' : input.link.transportLabel;
+      const ssid = input.link.wifi?.ssid || input.rfReport?.wifi?.ssid || '';
+      const baseLabel = input.link.isWifi && ssid ? `${input.link.transportLabel} · ${ssid}` : input.link.transportLabel;
+      const linkText = !input.link.connected
+        ? '离线'
+        : input.link.validated === false
+          ? '未校验'
+          : (input.link.isVpn ? `${baseLabel} · VPN` : baseLabel);
       const linkTone = !input.link.connected ? 'danger' : input.link.validated === false ? 'warn' : 'ok';
       linkPill.textContent = linkText;
       linkPill.setAttribute('data-tone', linkTone);
@@ -154,9 +183,48 @@
         cell.onclick = () => {
           if (dim.id === 'access_signal' || dim.id === 'latency_stability') selectView('monitor');
           else if (dim.id === 'reachability_dns') selectView('privacy');
+          else if (dim.id === 'ssh_relay') selectView('server');
           else selectView('settings');
         };
         dimBox.append(cell);
+      }
+    }
+
+    const wa = snapshot.weightedAnalysis;
+    if (wa) {
+      if ($('home-weighted-formula')) {
+        const capText = wa.appliedCaps?.length
+          ? ` · 触发封顶 ≤${wa.appliedCaps.at(-1).cap}（${wa.appliedCaps.map(c => c.label).join(' / ')}）`
+          : ' · 无封顶扣减';
+        $('home-weighted-formula').textContent = `归一化加权 ${wa.rawWeightedScore.toFixed(1)} → 总分 ${wa.finalScore}${capText}`;
+      }
+      const wBox = $('home-weighted-breakdown');
+      if (wBox) {
+        wBox.replaceChildren();
+        for (const item of wa.breakdown || []) {
+          const row = text('div', '', `home-weight-row${wa.dominantDrag?.id === item.id ? ' is-drag' : ''}${item.available ? '' : ' is-unmeasured'}`);
+          const top = text('div', '', 'home-weight-top');
+          top.append(
+            text('span', item.label, 'home-weight-name'),
+            text('span', item.available ? `${item.score} 分` : '未测', 'home-weight-score'),
+            text('span', item.available ? `权重 ${item.baseWeightPct}% → 实效 ${item.effectiveWeightPct}%` : `基础权重 ${item.baseWeightPct}% · 不计分母`, 'home-weight-pct'),
+            text('span', item.available ? `贡献 +${item.contribution.toFixed(1)} / 扣减 -${item.deduction.toFixed(1)}` : '—', 'home-weight-contrib')
+          );
+          const track = text('div', '', 'home-weight-track');
+          const fill = text('div', '', 'home-weight-fill');
+          fill.setAttribute('data-tone', !item.available ? 'neutral' : item.score >= 80 ? 'ok' : item.score >= 55 ? 'warn' : 'danger');
+          fill.setAttribute('style', `width:${item.available ? Math.max(2, Math.min(100, item.score)) : 0}%`);
+          track.append(fill);
+          row.append(top, track);
+          wBox.append(row);
+        }
+      }
+      const pa = wa.pathAttribution;
+      if (pa) {
+        if ($('home-path-attribution')) $('home-path-attribution').setAttribute('data-scope', pa.scope || 'balanced');
+        if ($('home-path-title')) $('home-path-title').textContent = pa.title || '等待综合采样';
+        if ($('home-path-detail')) $('home-path-detail').textContent = pa.detail || '';
+        if ($('home-path-suggestion')) $('home-path-suggestion').textContent = pa.suggestion ? `建议：${pa.suggestion}` : '';
       }
     }
 
@@ -197,17 +265,131 @@
       meta.textContent = parts.join(' · ');
     }
   }
-  async function runHomeQualityCheck() {
-    if (homeState.checkBusy) return;
+  function invalidateStaleNetworkProbes(offline = false) {
+    clearTimeout(homeState.autoRecheckTimer);
+    homeState.autoRecheckTimer = null;
+    homeState.checkToken++;
+    homeState.checkBusy = false;
+    homeState.httpsProbe = null;
+    homeState.dnsInspection = null;
+    homeState.systemEgress = null;
+    homeState.systemEgressError = null;
+    homeState.proxyEgress = null;
+    homeState.proxyEgressError = null;
+    egressGeneration++;
+    privacyRunToken++;
+    activePrivacy = null;
+    renderActivePrivacy();
+    if ($('home-check-btn')) { $('home-check-btn').disabled = false; $('home-check-btn').textContent = '一键体检'; }
+    for (const route of ['system', 'proxy']) {
+      if ($(`egress-${route}-ip`)) $(`egress-${route}-ip`).textContent = '—';
+      if ($(`egress-${route}-location`)) $(`egress-${route}-location`).textContent = '地理位置未知';
+      if ($(`egress-${route}-status`)) {
+        $(`egress-${route}-status`).textContent = offline
+          ? '设备离线'
+          : (route === 'proxy' && !activeController ? '未连接控制器' : '网络变化，待复测');
+      }
+    }
+    if ($('egress-refresh')) $('egress-refresh').disabled = false;
+    window.MonitorTools?.clearLossSamples?.(offline ? '设备已离线，等待网络恢复' : '网络已切换，准备自动复测…');
+  }
+  function scheduleAutoQualityRecheck(delayMs = 800) {
+    clearTimeout(homeState.autoRecheckTimer);
+    if (!invoke) return;
+    // 网络切换后去抖复检，既避开 DHCP/路由震荡，又能自动刷新全部探针指标。
+    // Debounce auto-recheck after network switches so DHCP/route settles before refreshing all probes.
+    homeState.autoRecheckTimer = setTimeout(() => {
+      homeState.autoRecheckTimer = null;
+      if (document.hidden) return;
+      if (homeState.systemNetwork && !homeState.systemNetwork.connected) return;
+      runHomeQualityCheck({ force: true });
+    }, delayMs);
+  }
+  function applySystemNetworkSnapshot(snapshot, { forceRecheck = false } = {}) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    const prev = homeState.systemNetwork;
+    const prevFp = homeState.networkFingerprint;
+    const nextFp = String(snapshot.fingerprint || (snapshot.connected ? 'online' : 'offline'));
+    const isInitial = !prevFp;
+    const switched = !isInitial && nextFp !== prevFp;
+    const connectedChanged = prev != null && Boolean(prev.connected) !== Boolean(snapshot.connected);
+
+    homeState.systemNetwork = snapshot;
+    homeState.networkFingerprint = nextFp;
+    window.MonitorTools?.syncLocalWifi?.(snapshot.wifi || null);
+
+    if (switched || connectedChanged || forceRecheck) {
+      invalidateStaleNetworkProbes(!snapshot.connected);
+      renderHome();
+      renderStatus();
+      if (snapshot.connected) {
+        scheduleAutoQualityRecheck(800);
+        if (activeController && collecting && !document.hidden && !liveBusy) {
+          clearTimeout(timer);
+          poll(generation);
+        }
+      }
+      return;
+    }
+    renderHome();
+  }
+  async function refreshSystemNetwork({ forceRecheckOnOnline = false } = {}) {
+    if (!invoke) {
+      renderHome();
+      return null;
+    }
+    try {
+      const snap = await invoke('system_network');
+      if (snap && typeof snap === 'object' && 'connected' in snap) {
+        const shouldForce = forceRecheckOnOnline && Boolean(snap.connected) &&
+          (!homeState.systemNetwork || homeState.systemNetwork.fingerprint === snap.fingerprint) &&
+          Boolean(homeState.systemEgressError || homeState.httpsProbe?.error || !homeState.httpsProbe);
+        applySystemNetworkSnapshot(snap, { forceRecheck: shouldForce });
+        return snap;
+      }
+    } catch (_) {}
+    if (forceRecheckOnOnline && window.navigator?.onLine !== false) {
+      invalidateStaleNetworkProbes(false);
+      renderHome();
+      scheduleAutoQualityRecheck(800);
+    } else {
+      renderHome();
+    }
+    return null;
+  }
+  function scheduleNetworkFallbackPoll() {
+    clearTimeout(homeState.networkPollTimer);
+    if (!invoke || homeState.networkEventReady) return;
+    homeState.networkPollTimer = setTimeout(async () => {
+      if (!document.hidden && !homeState.networkEventReady) {
+        await refreshSystemNetwork();
+      }
+      scheduleNetworkFallbackPoll();
+    }, 8000);
+  }
+  async function runHomeQualityCheck({ force = false } = {}) {
+    if (homeState.checkBusy && !force) return;
     if (!invoke) {
       if ($('home-summary')) $('home-summary').textContent = '综合体检请使用 Wiesler 桌面程序。';
       return;
     }
+    clearTimeout(homeState.autoRecheckTimer);
+    homeState.autoRecheckTimer = null;
     homeState.checkBusy = true;
     const token = ++homeState.checkToken;
     if ($('home-check-btn')) { $('home-check-btn').disabled = true; $('home-check-btn').textContent = '体检中…'; }
     const lossStats = window.MonitorTools?.getLossStats?.();
     const tasks = [
+      Promise.resolve(invoke('system_network'))
+        .then(snap => {
+          if (token === homeState.checkToken && snap && typeof snap === 'object' && 'connected' in snap) {
+            homeState.systemNetwork = snap;
+            homeState.networkFingerprint = String(snap.fingerprint || homeState.networkFingerprint);
+            window.MonitorTools?.syncLocalWifi?.(snap.wifi || null);
+            renderHome();
+          }
+        })
+        .catch(() => null),
       Promise.resolve(invoke('probe_https_204'))
         .then(res => { if (token === homeState.checkToken) { homeState.httpsProbe = res; renderHome(); } })
         .catch(err => { if (token === homeState.checkToken) { homeState.httpsProbe = { ok: false, error: err?.message || String(err) }; renderHome(); } }),
@@ -544,20 +726,22 @@
   function selectView(next) {
     if(view!==next)$('workspace-content').scrollTop=0;
     view=next;
-    for(const name of ['home','graph','monitor','diagnostics','privacy','settings']){
+    for(const name of ['home','graph','monitor','server','diagnostics','privacy','settings']){
       $(`view-${name}`)?.classList.toggle('active',name===view);
       $(`view-${name}`)?.setAttribute('aria-pressed',String(name===view));
     }
     if($('home-view'))$('home-view').hidden=view!=='home';
+    if($('server-view'))$('server-view').hidden=view!=='server';
     $('privacy-view').hidden=view!=='privacy';$('graph-view').hidden=view!=='graph';$('monitor-view').hidden=view!=='monitor';$('diagnostics').hidden=view!=='diagnostics';$('settings').hidden=view!=='settings';
     renderStatus();
     if(view==='home')renderHome();
     if(view==='graph')render();
+    if(view==='server')window.RemoteFlowUI?.onViewActivated?.();
     if(view==='diagnostics')window.MonitorTools.discoverDatabases?.();
     if(view==='privacy'&&dnsCapture)pollDns();
   }
-  for(const name of ['home','graph','monitor','diagnostics','privacy','settings'])if($(`view-${name}`))$(`view-${name}`).onclick=()=>selectView(name);
-  if($('home-check-btn'))$('home-check-btn').onclick=runHomeQualityCheck;
+  for(const name of ['home','graph','monitor','server','diagnostics','privacy','settings'])if($(`view-${name}`))$(`view-${name}`).onclick=()=>selectView(name);
+  if($('home-check-btn'))$('home-check-btn').onclick=()=>runHomeQualityCheck({ force: false });
   if($('home-monitor-toggle'))$('home-monitor-toggle').onclick=()=>{
     const loss=window.MonitorTools?.getLossStats?.();
     if(loss?.running)window.MonitorTools?.stopLoss?.();
@@ -568,6 +752,7 @@
     if($(id))$(id).onclick=()=>{window.MonitorTools?.setLossTarget?.(ip);renderHome();};
   }
   window.MonitorTools?.onChange?.(()=>renderHome());
+  window.RemoteFlowUI?.onChange?.(()=>renderHome());
   function render() {
     const flows=visible();
     if(!flows.some(f=>f.id===selected))selected=flows[0]?.id || null;
@@ -871,6 +1056,132 @@
   applyPerformanceMode(perfMode.code, false);
   applyThemeMode(themeMode.code, false);
   selectSettingsTab('controller');
+
+  function formatReleaseTime(iso) {
+    if (!iso) return '发布时间未知';
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return iso;
+    const d = new Date(ms);
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function renderUpdateResult(result) {
+    const statusEl = $('update-status'), detailsEl = $('update-details'), openBtn = $('update-open-release');
+    const summaryEl = $('settings-summary-about');
+    latestReleaseUrl = result.release_url || '';
+    const channel = result.prerelease ? '预发布版' : '正式版';
+    let tone = 'ok', headline = '';
+    if (result.status === 'update_available') {
+      tone = 'info';
+      headline = `发现新版本 ${result.latest_tag}（当前 v${result.current_version}）`;
+      if (summaryEl) summaryEl.textContent = '有新版本';
+    } else if (result.status === 'ahead_of_latest') {
+      tone = 'neutral';
+      headline = `当前版本 v${result.current_version} 高于远端最新 ${result.latest_tag}`;
+      if (summaryEl) summaryEl.textContent = `v${result.current_version}`;
+    } else {
+      tone = 'ok';
+      headline = `当前已是最新版本 v${result.current_version}`;
+      if (summaryEl) summaryEl.textContent = `v${result.current_version}`;
+    }
+    if (statusEl) {
+      statusEl.textContent = headline;
+      statusEl.setAttribute('data-tone', tone);
+    }
+    if (openBtn) {
+      openBtn.hidden = !latestReleaseUrl;
+      openBtn.textContent = result.status === 'update_available' ? '前往下载更新' : '前往发布页';
+    }
+    if (!detailsEl) return;
+    detailsEl.hidden = false;
+    if ($('update-version-title')) {
+      $('update-version-title').textContent = result.release_name || `Wiesler ${result.latest_tag}`;
+    }
+    if ($('update-channel-pill')) {
+      $('update-channel-pill').textContent = channel;
+      $('update-channel-pill').setAttribute('data-tone', result.prerelease ? 'warning' : 'ok');
+    }
+    if ($('update-meta')) {
+      const route = result.via_proxy ? '经本机代理查询' : '系统直连查询';
+      $('update-meta').textContent = `远端 ${result.latest_tag} · ${formatReleaseTime(result.published_at)} · ${route}`;
+    }
+    const assetsEl = $('update-assets');
+    if (assetsEl) {
+      assetsEl.replaceChildren();
+      const matched = (result.assets || []).filter(a => /windows|\.zip$|sha256/i.test(a.name));
+      const shownAssets = matched.length ? matched : (result.assets || []).slice(0, 4);
+      for (const asset of shownAssets) {
+        const label = asset.size > 0 ? `${asset.name} (${M.bytes(asset.size)})` : asset.name;
+        assetsEl.append(text('span', label, 'update-asset-chip'));
+      }
+      assetsEl.hidden = shownAssets.length === 0;
+    }
+    const notesEl = $('update-notes');
+    if (notesEl) {
+      const notes = (result.notes || '').trim();
+      notesEl.textContent = notes;
+      notesEl.hidden = !notes;
+    }
+  }
+
+  async function checkForUpdates() {
+    if (updateBusy) return;
+    const statusEl = $('update-status'), checkBtn = $('update-check');
+    if (!invoke) {
+      if (statusEl) {
+        statusEl.textContent = '检查更新请使用 Wiesler 桌面程序。';
+        statusEl.setAttribute('data-tone', 'warn');
+      }
+      return;
+    }
+    updateBusy = true;
+    const token = ++updateGeneration;
+    if (checkBtn) {
+      checkBtn.disabled = true;
+      checkBtn.textContent = '检查中…';
+    }
+    try {
+      const includePrerelease = Boolean($('update-include-prerelease')?.checked);
+      const result = await invoke('check_update', {
+        controller: activeController || null,
+        includePrerelease
+      });
+      if (token !== updateGeneration) return;
+      renderUpdateResult(result);
+    } catch (error) {
+      if (token !== updateGeneration) return;
+      const msg = error?.message || String(error);
+      if (statusEl) {
+        statusEl.textContent = `检查更新失败：${msg}`;
+        statusEl.setAttribute('data-tone', 'danger');
+      }
+    } finally {
+      if (token === updateGeneration) {
+        updateBusy = false;
+        if (checkBtn) {
+          checkBtn.disabled = false;
+          checkBtn.textContent = '检查更新';
+        }
+      }
+    }
+  }
+
+  async function openLatestRelease() {
+    if (!invoke || !latestReleaseUrl) return;
+    try {
+      await invoke('open_release_url', { url: latestReleaseUrl });
+    } catch (error) {
+      const statusEl = $('update-status');
+      if (statusEl) {
+        statusEl.textContent = `无法打开链接：${error?.message || String(error)}`;
+        statusEl.setAttribute('data-tone', 'danger');
+      }
+    }
+  }
+
+  if ($('update-check')) $('update-check').onclick = checkForUpdates;
+  if ($('update-open-release')) $('update-open-release').onclick = openLatestRelease;
   $('flow-animation').onchange=()=>{
     userPulsePreference = $('flow-animation').checked;
     animationEnabled = userPulsePreference;
@@ -1014,9 +1325,23 @@
     renderStatus();renderGraph(visible());
   };
   window.addEventListener('resize',()=>{positions.clear();renderGraph(visible());});
-  document.addEventListener('visibilitychange',()=>{clearTimeout(timer);clearTimeout(systemTimer);generation++;discovering=false;renderStatus();renderGraph(visible());if(document.hidden)return;if(collecting){if(!activeController){discover();return;}rebaseline=true;pollSystem(generation);poll(generation);}});
-  window.addEventListener('online', renderHome);
-  window.addEventListener('offline', renderHome);
+  document.addEventListener('visibilitychange',()=>{clearTimeout(timer);clearTimeout(systemTimer);generation++;discovering=false;renderStatus();renderGraph(visible());if(document.hidden){clearTimeout(homeState.autoRecheckTimer);homeState.autoRecheckTimer=null;return;}refreshSystemNetwork();if(collecting){if(!activeController){discover();return;}rebaseline=true;pollSystem(generation);poll(generation);}});
+  window.addEventListener('online', () => { refreshSystemNetwork({ forceRecheckOnOnline: true }); });
+  window.addEventListener('offline', () => { refreshSystemNetwork(); });
+  if (window.__TAURI__?.event?.listen) {
+    Promise.resolve(
+      window.__TAURI__.event.listen('network-changed', event => {
+        homeState.networkEventReady = true;
+        clearTimeout(homeState.networkPollTimer);
+        const payload = event?.payload;
+        if (payload?.snapshot) {
+          applySystemNetworkSnapshot(payload.snapshot, { forceRecheck: Boolean(payload.network_switched) });
+        }
+      })
+    ).catch(() => { scheduleNetworkFallbackPoll(); });
+  }
   renderHome();
+  refreshSystemNetwork();
+  scheduleNetworkFallbackPoll();
   discover();
 })();

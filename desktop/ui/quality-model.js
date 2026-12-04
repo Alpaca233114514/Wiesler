@@ -57,7 +57,8 @@
     access_signal: Object.freeze({ id: 'access_signal', label: '接入与信号', weight: 0.30 }),
     latency_stability: Object.freeze({ id: 'latency_stability', label: '延迟与稳定', weight: 0.35 }),
     reachability_dns: Object.freeze({ id: 'reachability_dns', label: '解析与连通', weight: 0.20 }),
-    proxy_health: Object.freeze({ id: 'proxy_health', label: '代理与链路', weight: 0.15 })
+    proxy_health: Object.freeze({ id: 'proxy_health', label: '代理与链路', weight: 0.15 }),
+    ssh_relay: Object.freeze({ id: 'ssh_relay', label: 'SSH 转发质量', weight: 0.20 })
   });
 
   const GRADES = Object.freeze({
@@ -184,8 +185,9 @@
       };
     }
 
-    if (rf?.wifi?.available) {
-      const w = rf.wifi;
+    const wifi = rf?.wifi?.available ? rf.wifi : (link.wifi?.available ? link.wifi : null);
+    if (wifi) {
+      const w = wifi;
       const rssi = Number.isFinite(w.rssi_dbm) && w.rssi_dbm >= -120 && w.rssi_dbm <= -20 ? w.rssi_dbm : null;
       let score = rssi != null
         ? scoreWifiRssi(rssi)
@@ -204,25 +206,29 @@
       const metric = [rssi != null ? `${rssi} dBm` : (w.signal_percent != null ? `${w.signal_percent}%` : null), bw ? `↓${bw}` : null]
         .filter(Boolean)
         .join(' · ') || 'Wi-Fi';
+      const vpnSuffix = link.isVpn ? ' · VPN' : '';
       return {
         ...meta,
         score: finalScore,
         available: true,
         statusText: w.bottleneck ? 'Wi-Fi 瓶颈' : (rssi != null ? wifiRssiGradeLabel(rssi) : validatedNote),
         primaryMetric: metric,
-        detail: `${w.ssid || 'Wi-Fi'}${w.channel ? ` · CH${w.channel}` : ''} · ${validatedNote}`
+        detail: `${w.ssid || 'Wi-Fi'}${w.channel ? ` · CH${w.channel}` : ''}${vpnSuffix} · ${validatedNote}`
       };
     }
 
     const baseScore = link.validated === false ? 40 : (link.validated === true ? 90 : 80);
     const label = link.transportLabel || '有线 / 系统网络';
+    const bw = formatMbps(link.linkSpeedMbps);
+    const primaryMetric = bw ? `${label} · ↓${bw}` : label;
+    const detailPrefix = link.interfaceName ? `${link.interfaceName}${link.isVpn ? ' · VPN' : ''}` : null;
     return {
       ...meta,
       score: baseScore,
       available: true,
       statusText: validatedNote,
-      primaryMetric: label,
-      detail: '开启射频监测可采集 Wi-Fi RSSI / ADB 双卡信号'
+      primaryMetric,
+      detail: detailPrefix ? `${detailPrefix} · ${validatedNote}` : '开启射频监测可采集 Wi-Fi RSSI / ADB 双卡信号'
     };
   }
 
@@ -428,6 +434,92 @@
     };
   }
 
+  function scoreSshRelay(input) {
+    const meta = DIMENSION_META.ssh_relay;
+    const rf = input.remoteFlow || null;
+    const applicable = Boolean(rf && (rf.running || (rf.sample_count || 0) > 0 || rf.error));
+    if (!applicable) {
+      return {
+        ...meta,
+        score: null,
+        available: false,
+        statusText: '未连接',
+        primaryMetric: '未开启',
+        detail: '未开启服务器监控，该项不计扣分；连接后自动参与加权总分与分段瓶颈归因'
+      };
+    }
+
+    if (rf.error && !rf.running && !(rf.sample_count > 0)) {
+      return {
+        ...meta,
+        score: 12,
+        available: true,
+        statusText: '通道中断',
+        primaryMetric: 'SSH 失败',
+        detail: rf.error
+      };
+    }
+
+    const rq = rf.relay_quality || null;
+    let score = Number.isFinite(rq?.score) ? rq.score : null;
+    if (score == null && (rf.sample_count || 0) > 0) {
+      // 兼容仅有基础 TCP/网卡统计的快照，避免有样本却无分。
+      // Fallback score when a remote snapshot has counters without precomputed relay_quality.
+      let fallback = 86;
+      const retrans = rf.tcp_summary?.retrans_ratio_pct;
+      if (Number.isFinite(retrans) && retrans > 0.5) fallback -= Math.min(45, (retrans - 0.5) * 7);
+      const medRtt = rf.tcp_summary?.median_rtt_ms;
+      if (Number.isFinite(medRtt) && medRtt > 250) fallback -= Math.min(30, (medRtt - 250) * 0.12);
+      const drops = (rf.interfaces || []).filter(i => !i.is_loopback).reduce((sum, i) => sum + (i.drop_delta || 0), 0);
+      fallback -= Math.min(35, drops * 6);
+      score = clamp(Math.round(fallback), 10, 100);
+    }
+
+    if (score == null) {
+      return {
+        ...meta,
+        score: null,
+        available: false,
+        statusText: rf.status === 'connecting' ? '连接中' : '等待差分',
+        primaryMetric: rf.hostname || rf.target_label || '建立中',
+        detail: '正在等待远端连续帧完成分段速率与重传差分'
+      };
+    }
+
+    if (rf.status === 'retrying' || rf.error) score = Math.min(score, 35);
+    const finalScore = clamp(Math.round(score), 0, 100);
+    const inRtt = rq?.inbound?.median_rtt_ms;
+    const outRtt = rq?.outbound?.median_rtt_ms;
+    const retrans = rq?.tcp_retrans_ratio_pct ?? rf.tcp_summary?.retrans_ratio_pct;
+    const metricParts = [];
+    if (Number.isFinite(inRtt)) metricParts.push(`入 ${Math.round(inRtt)}ms`);
+    if (Number.isFinite(outRtt)) metricParts.push(`出 ${outRtt < 10 ? outRtt.toFixed(1) : Math.round(outRtt)}ms`);
+    if (!metricParts.length && Number.isFinite(retrans)) metricParts.push(`重传 ${retrans.toFixed(2)}%`);
+    if (!metricParts.length) metricParts.push(rf.hostname || '远端在线');
+
+    const statusLabels = {
+      CLIENT_TO_SERVER_CONGESTION: '入站跨境拥塞',
+      SERVER_EGRESS_DEGRADED: '服务器出站异常',
+      SERVER_NIC_DROPS: '服务器网卡丢包',
+      TCP_RETRANS_ELEVATED: 'TCP 重传偏高',
+      INTERFACE_ONLY: '仅接口指标',
+      HEALTHY: '转发平稳'
+    };
+    const statusText = rf.error
+      ? '通道波动'
+      : (statusLabels[rq?.bottleneck] || (finalScore >= 80 ? '转发良好' : finalScore >= 60 ? '轻度波动' : '转发受限'));
+    const hostPrefix = rf.hostname || rf.target_label || '远端服务器';
+
+    return {
+      ...meta,
+      score: finalScore,
+      available: true,
+      statusText,
+      primaryMetric: metricParts.join(' · '),
+      detail: rq?.headline ? `${hostPrefix} · ${rq.headline}` : `${hostPrefix} · ${statusText}`
+    };
+  }
+
   function gradeFor(score, connected) {
     if (!connected) return GRADES.OFFLINE;
     if (score >= 90) return GRADES.EXCELLENT;
@@ -468,7 +560,7 @@
     else if (loss < 2.5 && rtt < 120) game = ['usable', '中度延迟'];
     else game = ['degraded', '延迟或丢包偏高'];
 
-    const rxMbps = input.rfReport?.wifi?.rx_mbps ?? null;
+    const rxMbps = input.rfReport?.wifi?.rx_mbps ?? link.wifi?.rx_mbps ?? link.linkSpeedMbps ?? null;
     let stream;
     if (failedValidation) stream = ['degraded', '联网校验未通过'];
     else if ((loss || 0) >= 8 || overall < 50) stream = ['degraded', '易缓冲'];
@@ -477,11 +569,15 @@
     else stream = ['degraded', '带宽或链路受限'];
 
     const https = input.httpsProbe;
+    const rq = input.remoteFlow?.relay_quality;
     let proxy;
-    if (!input.controllerEnabled && !https) proxy = ['unknown', '未接入控制器'];
+    if (!input.controllerEnabled && !https && !rq?.score) proxy = ['unknown', '未接入控制器'];
     else if (input.controllerEnabled && !input.controllerHealthy) proxy = ['degraded', '控制器断开'];
     else if (input.proxyEgressError) proxy = ['degraded', '代理出口失败'];
-    else if (input.proxyEgress?.ip && (!https || https.ok)) proxy = ['optimal', '代理链路正常'];
+    else if (rq?.score != null && rq.score < 50) proxy = ['degraded', '服务器转发受限'];
+    else if (rq?.bottleneck === 'CLIENT_TO_SERVER_CONGESTION') proxy = ['usable', '跨境入站偏高 · 出口快'];
+    else if (input.proxyEgress?.ip && (!https || https.ok)) proxy = ['optimal', rq?.score != null ? `代理与转发 ${rq.score} 分` : '代理链路正常'];
+    else if (rq?.score != null && rq.score >= 75) proxy = ['optimal', `SSH 转发 ${rq.score} 分`];
     else if (https?.ok) proxy = ['optimal', '204 连通正常'];
     else if (https?.error) proxy = ['degraded', '204 超时或阻断'];
     else proxy = ['usable', '控制器已连'];
@@ -520,7 +616,8 @@
     if (Number.isFinite(input.lossPercent)) summaryParts.push(`丢包 ${input.lossPercent.toFixed(1)}%`);
     if (jitterMs != null) summaryParts.push(`抖动 ${jitterMs.toFixed(1)}ms`);
     if (input.httpsProbe?.ok && Number.isFinite(input.httpsProbe.latency_ms)) summaryParts.push(`204 ${Math.round(input.httpsProbe.latency_ms)}ms`);
-    if (input.rfReport?.wifi?.available && Number.isFinite(input.rfReport.wifi.rssi_dbm)) summaryParts.push(`Wi-Fi ${input.rfReport.wifi.rssi_dbm}dBm`);
+    const activeWifi = input.rfReport?.wifi?.available ? input.rfReport.wifi : (link.wifi?.available ? link.wifi : null);
+    if (activeWifi && Number.isFinite(activeWifi.rssi_dbm)) summaryParts.push(`Wi-Fi ${activeWifi.rssi_dbm}dBm`);
     const summary = summaryParts.join(' · ') || `已测 ${measuredCount}/${totalApplicable} 维 · 点击一键体检补齐延迟与连通性`;
 
     const weakest = dimensions
@@ -537,6 +634,92 @@
     return { headline, summary, advice };
   }
 
+  function buildWeightedAnalysis(input, dimensions, rawWeighted, finalScore, appliedCaps) {
+    const measured = dimensions.filter(d => d.available && d.score != null);
+    const weightSum = Math.max(1e-6, measured.reduce((sum, d) => sum + d.weight, 0));
+    const breakdown = dimensions.map(d => {
+      const included = Boolean(d.available && d.score != null);
+      const effectiveWeight = included ? d.weight / weightSum : 0;
+      const contribution = included ? d.score * effectiveWeight : 0;
+      const deduction = included ? (100 - d.score) * effectiveWeight : 0;
+      return {
+        id: d.id,
+        label: d.label,
+        available: included,
+        score: d.score,
+        statusText: d.statusText,
+        baseWeight: d.weight,
+        baseWeightPct: Math.round(d.weight * 100),
+        effectiveWeight: Number(effectiveWeight.toFixed(4)),
+        effectiveWeightPct: Number((effectiveWeight * 100).toFixed(1)),
+        contribution: Number(contribution.toFixed(1)),
+        deduction: Number(deduction.toFixed(1))
+      };
+    });
+
+    const dominantDrag = breakdown
+      .filter(b => b.available && b.deduction >= 2)
+      .sort((a, b) => b.deduction - a.deduction)[0] || null;
+
+    const rq = input.remoteFlow?.relay_quality || null;
+    const rfAttr = input.rfReport?.attribution || null;
+    let pathAttribution;
+    if (input.link?.connected === false) {
+      pathAttribution = {
+        scope: 'local_offline',
+        title: '本机链路离线',
+        detail: '操作系统报告当前无可用网络连接。',
+        suggestion: '先恢复 Wi-Fi 或有线网卡连接。'
+      };
+    } else if (rfAttr && ['CELLULAR_RF_POLLUTION', 'WIFI_HOTSPOT_BOTTLENECK', 'COMPOUND_FAULT'].includes(rfAttr.cause)) {
+      pathAttribution = {
+        scope: 'local_rf',
+        title: rfAttr.title,
+        detail: rfAttr.detail,
+        suggestion: rfAttr.suggestion || '优先排查无线或蜂窝射频干扰。'
+      };
+    } else if (Number.isFinite(input.lossPercent) && input.lossPercent >= 15) {
+      pathAttribution = {
+        scope: 'local_access_loss',
+        title: `本地接入段存在高丢包（${input.lossPercent.toFixed(1)}%）`,
+        detail: 'ICMP 连续探针显示本机出网即存在丢包，会叠加拖累下游全部代理与转发连接。',
+        suggestion: '先排查本地路由器、Wi-Fi 或宽带运营商线路。'
+      };
+    } else if (rq && ['CLIENT_TO_SERVER_CONGESTION', 'SERVER_EGRESS_DEGRADED', 'SERVER_NIC_DROPS'].includes(rq.bottleneck)) {
+      pathAttribution = {
+        scope: 'ssh_relay',
+        title: rq.headline,
+        detail: rq.detail,
+        suggestion: rq.suggestion
+      };
+    } else if (dominantDrag && dominantDrag.score < 70) {
+      const dim = dimensions.find(d => d.id === dominantDrag.id);
+      pathAttribution = {
+        scope: dominantDrag.id,
+        title: `当前主要扣分项：${dominantDrag.label}（-${dominantDrag.deduction.toFixed(1)} 分）`,
+        detail: dim?.detail || `${dominantDrag.label} 实测得分 ${dominantDrag.score} 分，占有效权重 ${dominantDrag.effectiveWeightPct}%。`,
+        suggestion: `优先优化「${dominantDrag.label}」可获得最高总分提升。`
+      };
+    } else {
+      pathAttribution = {
+        scope: 'balanced',
+        title: '全链路各维度均衡健康',
+        detail: `已纳入 ${measured.length} 个实测维度归一化加权（原始加权 ${rawWeighted.toFixed(1)} 分）。`,
+        suggestion: measured.length < 4 ? '可开启持续监测或接入服务器 SSH 流，获得端到端分段归因。' : '保持当前链路策略即可。'
+      };
+    }
+
+    return {
+      rawWeightedScore: Number(rawWeighted.toFixed(1)),
+      finalScore,
+      appliedCaps,
+      measuredWeightSum: Number(weightSum.toFixed(2)),
+      breakdown,
+      dominantDrag,
+      pathAttribution
+    };
+  }
+
   function evaluate(input = {}, history = []) {
     const nowMs = Number.isFinite(input.nowMs) ? input.nowMs : Date.now();
     const jitterMs = computeJitterMs(input.recentPings);
@@ -544,13 +727,20 @@
     const latencyDim = scoreLatencyAndStability(input, jitterMs);
     const reachDim = scoreReachabilityAndDns(input);
     const proxyDim = scoreProxyHealth(input);
+    const sshRelayDim = scoreSshRelay(input);
 
-    const dimensions = [accessDim, latencyDim, reachDim, proxyDim];
+    const dimensions = [accessDim, latencyDim, reachDim, proxyDim, sshRelayDim];
     const proxyApplicable = Boolean(input.controllerEnabled || input.proxyEgress || input.proxyEgressError);
-    const totalApplicable = proxyApplicable ? 4 : 3;
+    const sshApplicable = Boolean(
+      input.remoteFlow && (input.remoteFlow.running || (input.remoteFlow.sample_count || 0) > 0 || input.remoteFlow.error)
+    );
+    const totalApplicable = 3 + (proxyApplicable ? 1 : 0) + (sshApplicable ? 1 : 0);
     const measured = dimensions.filter(d => d.available && d.score != null);
 
     if (input.link?.connected === false) {
+      const weightedAnalysis = buildWeightedAnalysis(input, dimensions, 0, 0, [
+        { code: 'OFFLINE', label: '本机离线封顶', cap: 0 }
+      ]);
       return {
         evaluatedAtMs: nowMs,
         overallScore: 0,
@@ -562,6 +752,7 @@
         totalApplicableDimensions: totalApplicable,
         jitterMs,
         dimensions,
+        weightedAnalysis,
         scenarios: buildScenarios(input, 0, jitterMs),
         history
       };
@@ -570,20 +761,32 @@
     // 按实际已测维度动态归一化权重，绝不伪造未探测维度的分数。
     // Dynamically normalize weights strictly over measured dimensions so unprobed metrics never fabricate scores.
     const weightSum = Math.max(1e-6, measured.reduce((sum, d) => sum + d.weight, 0));
-    let weighted = measured.reduce((sum, d) => sum + d.score * d.weight, 0) / weightSum;
+    const rawWeighted = measured.reduce((sum, d) => sum + d.score * d.weight, 0) / weightSum;
+    let weighted = rawWeighted;
 
-    // 关键短板硬封顶：防止严重丢包、射频污染或无线瓶颈被平均值掩盖。
-    // Hard bottleneck caps prevent severe loss, RF pollution, or Wi-Fi bottlenecks from being hidden by averages.
+    // 关键短板硬封顶：防止严重丢包、射频污染、无线瓶颈或服务器转发重度异常被平均值掩盖。
+    // Hard bottleneck caps prevent severe loss, RF pollution, Wi-Fi bottlenecks, or severe relay faults from being masked.
+    const appliedCaps = [];
+    const applyCap = (code, label, cap) => {
+      if (weighted > cap) {
+        weighted = cap;
+        appliedCaps.push({ code, label, cap });
+      }
+    };
     const lossPct = Number.isFinite(input.lossPercent) ? input.lossPercent : null;
-    if (lossPct != null && lossPct >= 30) weighted = Math.min(weighted, 39);
-    else if (lossPct != null && lossPct >= 15) weighted = Math.min(weighted, 54);
-    if (input.rfReport?.severity === 'severe') weighted = Math.min(weighted, 42);
-    if (input.rfReport?.wifi?.bottleneck) weighted = Math.min(weighted, 55);
-    if (input.link?.validated === false) weighted = Math.min(weighted, 45);
+    if (lossPct != null && lossPct >= 30) applyCap('LOSS_SEVERE', '严重丢包 ≥30%', 39);
+    else if (lossPct != null && lossPct >= 15) applyCap('LOSS_HIGH', '明显丢包 ≥15%', 54);
+    if (input.rfReport?.severity === 'severe') applyCap('RF_SEVERE', '射频重度污染', 42);
+    if (input.rfReport?.wifi?.bottleneck) applyCap('WIFI_BOTTLENECK', 'Wi-Fi 无线瓶颈', 55);
+    if (input.link?.validated === false) applyCap('LINK_UNVALIDATED', '系统联网校验未通过', 45);
+    if (sshRelayDim.available && sshRelayDim.score != null && sshRelayDim.score <= 35) {
+      applyCap('SSH_RELAY_SEVERE', 'SSH 转发链路严重异常', 52);
+    }
 
     const overall = clamp(Math.round(weighted), 1, 100);
     const grade = gradeFor(overall, true);
     const diag = buildDiagnosisText(input, overall, grade, jitterMs, dimensions, measured.length, totalApplicable);
+    const weightedAnalysis = buildWeightedAnalysis(input, dimensions, rawWeighted, overall, appliedCaps);
 
     return {
       evaluatedAtMs: nowMs,
@@ -596,6 +799,7 @@
       totalApplicableDimensions: totalApplicable,
       jitterMs,
       dimensions,
+      weightedAnalysis,
       scenarios: buildScenarios(input, overall, jitterMs),
       history
     };

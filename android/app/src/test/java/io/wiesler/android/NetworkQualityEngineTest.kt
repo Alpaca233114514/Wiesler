@@ -239,4 +239,45 @@ class NetworkQualityEngineTest {
         assertEquals(83, list.first().score)
         assertEquals(87, list.last().score)
     }
+
+    @Test
+    fun classifyTransitionDetectsWifiConnectSwitchValidationAndIgnoresRssiJitter() {
+        val offline = SystemLinkSnapshot(connected = false, transportLabel = "未连接网络")
+        val wifiUnvalidated = SystemLinkSnapshot(
+            connected = true,
+            transportLabel = "Wi-Fi",
+            isWifi = true,
+            validated = false,
+            wifiRssiDbm = -58,
+            interfaceName = "wlan0",
+            networkHandle = 1001L,
+            localAddresses = listOf("192.168.1.20"),
+            dnsServers = listOf("192.168.1.1")
+        )
+        val wifiValidated = wifiUnvalidated.copy(validated = true)
+        val wifiRssiJitter = wifiValidated.copy(wifiRssiDbm = -64, downstreamKbps = 180_000)
+        val wifiSwitchedSsid = wifiValidated.copy(
+            networkHandle = 1002L,
+            localAddresses = listOf("10.0.0.8"),
+            dnsServers = listOf("10.0.0.1")
+        )
+        val cellular = SystemLinkSnapshot(
+            connected = true,
+            transportLabel = "移动网络",
+            isCellular = true,
+            validated = true,
+            interfaceName = "rmnet_data0",
+            networkHandle = 2001L,
+            localAddresses = listOf("100.64.0.5"),
+            dnsServers = listOf("223.5.5.5")
+        )
+
+        assertEquals(NetworkTransition.NONE, NetworkQualityEngine.classifyTransition(null, offline))
+        assertEquals(NetworkTransition.CONNECTED, NetworkQualityEngine.classifyTransition(offline, wifiUnvalidated))
+        assertEquals(NetworkTransition.VALIDATED_RECOVERED, NetworkQualityEngine.classifyTransition(wifiUnvalidated, wifiValidated))
+        assertEquals(NetworkTransition.NONE, NetworkQualityEngine.classifyTransition(wifiValidated, wifiRssiJitter))
+        assertEquals(NetworkTransition.SWITCHED, NetworkQualityEngine.classifyTransition(wifiValidated, wifiSwitchedSsid))
+        assertEquals(NetworkTransition.SWITCHED, NetworkQualityEngine.classifyTransition(cellular, wifiValidated))
+        assertEquals(NetworkTransition.DISCONNECTED, NetworkQualityEngine.classifyTransition(wifiValidated, offline))
+    }
 }

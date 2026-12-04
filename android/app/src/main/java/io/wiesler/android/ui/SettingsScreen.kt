@@ -69,6 +69,8 @@ import io.wiesler.android.DiscoveredController
 import io.wiesler.android.MonitorPerformanceMode
 import io.wiesler.android.R
 import io.wiesler.android.ThemePreference
+import io.wiesler.android.UpdateStatus
+import io.wiesler.android.formatBytes
 
 private enum class SettingsSection(val title: String) {
     CONTROLLER("控制器"),
@@ -90,7 +92,10 @@ fun SettingsScreen(
     onToggleExpectProxy: (Boolean) -> Unit,
     onChangeThemeMode: (ThemePreference) -> Unit,
     onToggleDynamicColor: (Boolean) -> Unit,
-    onOpenScopeDialog: () -> Unit
+    onOpenScopeDialog: () -> Unit,
+    onCheckUpdate: () -> Unit,
+    onToggleIncludePrerelease: (Boolean) -> Unit,
+    onOpenReleaseUrl: (String) -> Unit
 ) {
     var activeSection by remember { mutableStateOf<SettingsSection?>(null) }
 
@@ -141,8 +146,12 @@ fun SettingsScreen(
                 onToggleDynamicColor = onToggleDynamicColor
             )
             SettingsSection.ABOUT -> AboutSettingsPage(
+                state = state,
                 onBack = { activeSection = null },
-                onOpenScopeDialog = onOpenScopeDialog
+                onOpenScopeDialog = onOpenScopeDialog,
+                onCheckUpdate = onCheckUpdate,
+                onToggleIncludePrerelease = onToggleIncludePrerelease,
+                onOpenReleaseUrl = onOpenReleaseUrl
             )
         }
     }
@@ -216,10 +225,12 @@ private fun SettingsRootMenu(
                 contentPadding = PaddingValues(vertical = 4.dp),
                 contentSpacing = 0
             ) {
+                val hasUpdate = state.update.result?.status == UpdateStatus.UPDATE_AVAILABLE
                 SettingsCategoryRow(
                     icon = Icons.Rounded.Info,
                     title = SettingsSection.ABOUT.title,
-                    value = "0.1.1",
+                    value = if (hasUpdate) "有新版本" else "0.2.0",
+                    valueColor = if (hasUpdate) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     onClick = { onSelectSection(SettingsSection.ABOUT) }
                 )
             }
@@ -563,14 +574,21 @@ private fun AppearanceSettingsPage(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun AboutSettingsPage(
+    state: WieslerUiState,
     onBack: () -> Unit,
-    onOpenScopeDialog: () -> Unit
+    onOpenScopeDialog: () -> Unit,
+    onCheckUpdate: () -> Unit,
+    onToggleIncludePrerelease: (Boolean) -> Unit,
+    onOpenReleaseUrl: (String) -> Unit
 ) {
+    val semantic = LocalWieslerColors.current
     val topClearance = LocalTopBarClearance.current
     val bottomClearance = LocalBottomBarClearance.current
     val isDark = LocalIsDarkTheme.current
+    val update = state.update
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -627,10 +645,143 @@ private fun AboutSettingsPage(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "v0.1.1",
+                        text = "v0.2.0",
                         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+        }
+
+        item(key = "about_update") {
+            ExpressiveSectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("检查更新", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = "按需只读查询 GitHub Releases，不静默联网、不自动安装",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (update.busy) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        LoadingIndicator(modifier = Modifier.size(24.dp))
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("包含预发布版本", style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = update.includePrerelease,
+                        enabled = !update.busy,
+                        onCheckedChange = onToggleIncludePrerelease
+                    )
+                }
+
+                val result = update.result
+                val statusText = when {
+                    update.busy -> "正在查询 GitHub Releases…"
+                    update.error != null -> "检查更新失败：${update.error}"
+                    result == null -> "点击「检查更新」核对最新版本。"
+                    result.status == UpdateStatus.UPDATE_AVAILABLE ->
+                        "发现新版本 ${result.latestTag}（当前 v${result.currentVersion}）"
+                    result.status == UpdateStatus.AHEAD_OF_LATEST ->
+                        "当前版本 v${result.currentVersion} 高于远端最新 ${result.latestTag}"
+                    else -> "当前已是最新版本 v${result.currentVersion}"
+                }
+                val statusColor = when {
+                    update.error != null -> semantic.danger
+                    result?.status == UpdateStatus.UPDATE_AVAILABLE -> MaterialTheme.colorScheme.primary
+                    result?.status == UpdateStatus.UP_TO_DATE -> semantic.success
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = statusColor
+                )
+
+                if (result != null) {
+                    val channel = if (result.prerelease) "预发布版" else "正式版"
+                    val route = if (result.viaProxy) "经本机代理查询" else "系统直连查询"
+                    val meta = listOfNotNull(
+                        result.latestTag,
+                        channel,
+                        result.publishedAt?.take(10),
+                        route
+                    ).joinToString(" · ")
+                    Text(
+                        text = meta,
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    val apkAssets = result.assets.filter { it.name.endsWith(".apk", ignoreCase = true) }
+                    if (apkAssets.isNotEmpty()) {
+                        val summary = apkAssets.joinToString("\n") { asset ->
+                            if (asset.size > 0L) "${asset.name} (${formatBytes(asset.size.toDouble())})"
+                            else asset.name
+                        }
+                        Text(
+                            text = summary,
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (!result.notes.isNullOrBlank()) {
+                        Text(
+                            text = result.notes,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 8,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Max),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = onCheckUpdate,
+                        enabled = !update.busy,
+                        colors = wieslerPrimaryButtonColors(),
+                        shape = MaterialTheme.shapes.medium,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    ) {
+                        Text(if (update.busy) "检查中…" else "检查更新", maxLines = 1, softWrap = false)
+                    }
+                    if (result != null) {
+                        FilledTonalButton(
+                            onClick = { onOpenReleaseUrl(result.releaseUrl) },
+                            colors = wieslerSecondaryButtonColors(),
+                            shape = MaterialTheme.shapes.medium,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                        ) {
+                            Text(
+                                text = if (result.status == UpdateStatus.UPDATE_AVAILABLE) "前往下载" else "前往发布页",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                 }
             }
         }

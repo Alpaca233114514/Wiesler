@@ -2,7 +2,9 @@
 mod commands;
 mod discovery;
 mod dns_capture;
+mod network;
 mod packet_loss;
+mod remote_flow;
 mod rf;
 use std::{fs::OpenOptions, io::Write, path::PathBuf};
 
@@ -87,24 +89,34 @@ fn main() {
     log("starting desktop");
     let result = tauri::Builder::default()
         .manage(dns_capture::State::default())
+        .manage(remote_flow::State::default())
+        .manage(network::State::default())
         .manage(rf::State::default())
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 use tauri::Manager;
+                window.state::<network::State>().stop();
                 let state = window.state::<dns_capture::State>();
-                if let Ok(mut capture) = state.0.lock() {
-                    if let Some(capture) = capture.as_mut() {
-                        capture.stop();
-                    }
+                if let Ok(mut capture) = state.0.lock()
+                    && let Some(capture) = capture.as_mut()
+                {
+                    capture.stop();
+                }
+                let remote = window.state::<remote_flow::State>();
+                if let Ok(mut manager) = remote.0.lock() {
+                    manager.stop();
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             commands::snapshot,
             commands::system_snapshot,
+            network::system_network,
             commands::egress_address,
             commands::inspect_dns,
             commands::probe_https_204,
+            commands::check_update,
+            commands::open_release_url,
             dns_capture::dns_capture_start,
             dns_capture::dns_capture_snapshot,
             dns_capture::dns_capture_probe,
@@ -114,6 +126,12 @@ fn main() {
             commands::sessions,
             commands::diagnose,
             packet_loss::ping,
+            remote_flow::remote_discover_ssh_hosts,
+            remote_flow::remote_encrypt_key_to_env,
+            remote_flow::remote_check_env_key,
+            remote_flow::remote_flow_start,
+            remote_flow::remote_flow_snapshot,
+            remote_flow::remote_flow_stop,
             rf::rf_probe,
             rf::rf_reset
         ])
@@ -155,6 +173,10 @@ fn main() {
                 log(&format!("WebView2 window creation FAILED: {error:?}"));
                 error
             })?;
+            {
+                use tauri::Manager;
+                network::start_watcher(app.handle().clone(), app.state::<network::State>().inner());
+            }
             log("main window created");
             Ok(())
         })
